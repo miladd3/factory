@@ -115,13 +115,15 @@ export async function startServer(env: Record<string, string> = {}): Promise<Tes
   }
 }
 
-export async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 10_000, message?: () => string): Promise<T> {
+type Truthy<T> = Exclude<T, false | 0 | '' | null | undefined>
+
+export async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 10_000, message?: () => string): Promise<Truthy<T>> {
   const end = Date.now() + timeoutMs
   let last: unknown
   while (Date.now() < end) {
     try {
       const v = await fn()
-      if (v) return v
+      if (v) return v as Truthy<T>
     } catch (e) {
       last = e
     }

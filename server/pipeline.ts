@@ -314,23 +314,38 @@ function providerFor(cfg: FactoryConfig, stage: RunStage): ProviderName {
 async function startRun(taskId: number, stage: RunStage, opts: { agent?: ProviderName } = {}) {
   const t = taskRow(taskId)
   const cfg = await repos.config(repos.byId(t.repo_id).path)
-  const agent = opts.agent ?? providerFor(cfg, stage)
+  const agent = opts.agent ?? (await chooseAgent(cfg, providerFor(cfg, stage)))
   const runId = db.run('INSERT INTO runs (task_id, stage, agent, status, session_id, attempt, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     taskId, stage, agent, 'queued', null, 0, db.now())
   emit({ type: 'run', taskId, runId })
   enqueue(runId)
 }
 
+/** While a provider is paused for its limit, on_limit: switch_agent sends new stages to the other one. */
+async function chooseAgent(cfg: FactoryConfig, preferred: ProviderName): Promise<ProviderName> {
+  if (cfg.limits.on_limit !== 'switch_agent' || !usage.pausedUntil(preferred)) return preferred
+  const other: ProviderName = preferred === 'claude' ? 'codex' : 'claude'
+  return !usage.pausedUntil(other) && (await providers[other].available()) ? other : preferred
+}
+
+/** While claude is paused, on_limit: api_key runs on the key (up to the monthly cap). */
+function useApiKey(cfg: FactoryConfig, agent: ProviderName): boolean {
+  return cfg.limits.on_limit === 'api_key' && agent === 'claude' && !!env.anthropicApiKey &&
+    !!usage.pausedUntil('claude') && usage.apiSpendThisMonth() < cfg.limits.api_key_monthly_cap
+}
+
 /** Queue a run (new, retried or resumed). Its session id, if any, is resumed. */
 function enqueue(runId: number, opts: { apiKey?: boolean } = {}) {
   const r = runRow(runId)
   const t = taskRow(r.task_id)
-  void repos.config(repos.byId(t.repo_id).path).then((cfg) =>
-    schedule({
+  void repos.config(repos.byId(t.repo_id).path).then((cfg) => {
+    if (useApiKey(cfg, r.agent)) opts = { apiKey: true }
+    return schedule({
       priority: 'background', provider: r.agent, maxParallel: cfg.limits.max_parallel_runs,
-      reserve: cfg.limits.reserve_for_review, ignoreReserve: opts.apiKey,
+      reserve: cfg.limits.reserve_for_review, onApiKey: opts.apiKey,
       start: () => execute(runId, cfg, opts),
-    }).catch((e) => console.error(`[run ${runId}]`, e)))
+    })
+  }).catch((e) => console.error(`[run ${runId}]`, e))
 }
 
 async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boolean }) {
