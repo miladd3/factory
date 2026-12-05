@@ -158,7 +158,7 @@ export function createCodex(report: UsageReporter): Provider {
               const it = p.item ?? {}
               if (it.type === 'agentMessage' && typeof it.text === 'string') {
                 if (it.phase !== 'commentary') finalText = it.text
-                req.onLog?.('text', it.text)
+                if (!req.schema || !/^\s*[{[]/.test(it.text)) req.onLog?.('text', it.text)
               } else if (it.type === 'commandExecution') req.onLog?.('tool', `Bash ${String(it.command ?? '').slice(0, 200)}`)
               else if (it.type === 'fileChange') req.onLog?.('tool', `Edit ${(it.changes ?? []).map((c: any) => c.path).join(', ')}`)
             } else if (method === 'thread/tokenUsage/updated') {

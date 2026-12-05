@@ -92,7 +92,7 @@ export function createClaude(report: UsageReporter): Provider {
             for (const c of ev.message?.content ?? []) {
               if (c.type === 'text' && c.text) {
                 lastText = c.text
-                req.onLog?.('text', c.text)
+                if (!req.schema || !/^\s*[{[]/.test(c.text)) req.onLog?.('text', c.text)
               } else if (c.type === 'tool_use') req.onLog?.('tool', describeTool(c.name, c.input ?? {}))
             }
           } else if (ev.type === 'result') result = ev

@@ -489,6 +489,7 @@ async function afterImplement(id: number, runId: number, data: any, text: string
     return
   }
   const repo = repos.byId(t.repo_id)
+  if (data?.summary) log(runId, 'text', String(data.summary))
   const sha = await git.commitAll(t.worktree!, `${t.title}\n\n${data?.summary ?? text.slice(0, 500)}\n\nFactory task #${id}`)
   if (sha) log(runId, 'status', `Committed ${sha.slice(0, 10)}`)
   const head = await git.resolveSha(t.worktree!, 'HEAD')

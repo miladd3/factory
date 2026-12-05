@@ -75,5 +75,10 @@ function open(t: Toast) {
 }
 .toast-stack-title { font-size: var(--text-sm); }
 .toast-stack-text { font-size: var(--text-sm); opacity: 0.85; overflow-wrap: anywhere; }
+/* Phones: one toast at a time, so the page stays readable. */
+@media (max-width: 760px) {
+  .toast-stack { left: var(--space-3); right: var(--space-3); bottom: var(--space-3); width: auto; }
+  .toast-stack-item:not(:last-child) { display: none; }
+}
 .toast-stack-close { min-width: 36px; min-height: 36px; border: none; background: none; color: inherit; cursor: pointer; }
 </style>

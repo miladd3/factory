@@ -69,6 +69,7 @@ async function toggleNotify() {
 .app-bar-side { margin-left: auto; display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 .app-bar-notify {
   min-height: 32px;
+  white-space: nowrap;
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border);
   background: none;
