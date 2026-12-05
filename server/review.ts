@@ -172,14 +172,17 @@ function mustReview(f: ChangedFile, gate: FactoryConfig['gates']['code_review'])
 
 export async function getReview(key: string): Promise<Review> {
   const st = await state(key)
+  // factory.yaml may have been edited since the review was built: classify with the current rules.
+  st.cfg = await repos.config(st.ref.repo)
   const ov = db.cacheGet<Overview>(`overview:${key}`)
   const rows = db.all<{ path: string; class_override: 'important' | 'boring' | null; reviewed: number }>(
     'SELECT path, class_override, reviewed FROM review_files WHERE review_key = ?', key)
   const fs = new Map(rows.map((r) => [r.path, r]))
   const files: ChangedFile[] = st.files.map((f) => {
     const ai = ov?.files.find((x) => x.path === f.path)
-    let cls = f.ruleClass
-    let source: ChangedFile['classSource'] = classify(f.path, st.cfg).source
+    const rule = classify(f.path, st.cfg)
+    let cls = rule.class
+    let source: ChangedFile['classSource'] = rule.source
     if (ai?.risky && st.cfg.importance.ai_flags && cls === 'boring') {
       cls = 'important'
       source = 'ai'
@@ -189,7 +192,7 @@ export async function getReview(key: string): Promise<Review> {
       cls = s.class_override
       source = 'human'
     }
-    return { ...f, class: cls, classSource: source, aiReason: ai?.risky ? ai.reason : undefined,
+    return { ...f, ruleClass: rule.class, class: cls, classSource: source, aiReason: ai?.risky ? ai.reason : undefined,
       summary: ai?.summary, reviewed: !!s?.reviewed }
   })
   const appr = db.get<{ decision: Decision; at: string; comment: string | null }>(
