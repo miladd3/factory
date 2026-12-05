@@ -1,0 +1,259 @@
+// Thin wrapper around the git CLI. The only module that runs `git`.
+import { execFile, spawn } from 'node:child_process'
+import type { FileStatus, RemovedBlock } from '../shared/types.ts'
+
+export class GitError extends Error {
+  status = 400
+}
+
+export function git(repo: string, args: string[], opts: { env?: NodeJS.ProcessEnv; input?: string } = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'git', ['-C', repo, ...args],
+      { maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env } },
+      (err, stdout, stderr) => {
+        if (err) reject(new GitError(`git ${args[0]} failed: ${(stderr || err.message).trim()}`))
+        else resolve(stdout)
+      },
+    )
+    if (opts.input !== undefined) child.stdin?.end(opts.input)
+  })
+}
+
+export async function isRepo(path: string): Promise<boolean> {
+  try {
+    await git(path, ['rev-parse', '--git-dir'])
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function topLevel(path: string): Promise<string> {
+  return (await git(path, ['rev-parse', '--show-toplevel'])).trim()
+}
+
+export async function resolveSha(repo: string, ref: string): Promise<string> {
+  return (await git(repo, ['rev-parse', '--verify', `${ref}^{commit}`])).trim()
+}
+
+export async function tryResolve(repo: string, ref: string): Promise<string | null> {
+  try {
+    return await resolveSha(repo, ref)
+  } catch {
+    return null
+  }
+}
+
+export async function mergeBase(repo: string, a: string, b: string): Promise<string> {
+  return (await git(repo, ['merge-base', a, b])).trim()
+}
+
+export async function isAncestor(repo: string, a: string, b: string): Promise<boolean> {
+  try {
+    await git(repo, ['merge-base', '--is-ancestor', a, b])
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function listBranches(repo: string): Promise<string[]> {
+  const out = await git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'])
+  return out.split('\n').filter((b) => b && !b.endsWith('/HEAD'))
+}
+
+export async function defaultBranch(repo: string): Promise<string> {
+  const branches = await listBranches(repo)
+  for (const b of ['main', 'master', 'origin/main', 'origin/master']) if (branches.includes(b)) return b
+  try {
+    return (await git(repo, ['symbolic-ref', '--short', 'HEAD'])).trim()
+  } catch {
+    return branches[0] ?? 'HEAD'
+  }
+}
+
+export async function remoteUrl(repo: string, remote = 'origin'): Promise<string | null> {
+  try {
+    return (await git(repo, ['remote', 'get-url', remote])).trim()
+  } catch {
+    return null
+  }
+}
+
+export async function commits(repo: string, from: string, to: string) {
+  const out = await git(repo, ['log', '--format=%H%x1f%s%x1f%b%x1e', `${from}..${to}`])
+  return out
+    .split('\x1e')
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((r) => {
+      const [sha, subject, body] = r.split('\x1f')
+      return { sha, subject, body: (body ?? '').trim() }
+    })
+}
+
+export interface NameStatus {
+  path: string
+  oldPath?: string
+  status: FileStatus
+}
+
+export async function changedFiles(repo: string, from: string, to: string): Promise<NameStatus[]> {
+  const parts = (await git(repo, ['diff', '--name-status', '-M', '-z', from, to])).split('\0')
+  const files: NameStatus[] = []
+  for (let i = 0; i < parts.length - 1; ) {
+    const code = parts[i++]
+    if (code.startsWith('R')) {
+      const oldPath = parts[i++]
+      files.push({ path: parts[i++], oldPath, status: 'renamed' })
+    } else {
+      const status: FileStatus = code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified'
+      files.push({ path: parts[i++], status })
+    }
+  }
+  return files
+}
+
+export async function fileAt(repo: string, sha: string, path: string): Promise<string | null> {
+  try {
+    return await git(repo, ['show', `${sha}:${path}`])
+  } catch {
+    return null
+  }
+}
+
+export async function unifiedDiff(repo: string, from: string, to: string, context = 3): Promise<string> {
+  return git(repo, ['diff', '-M', `-U${context}`, from, to])
+}
+
+/** Added line numbers (in the new file) and removed blocks, from a zero-context diff. */
+export async function lineChanges(repo: string, from: string, to: string, path: string, oldPath?: string) {
+  const paths = oldPath ? [oldPath, path] : [path]
+  const out = await git(repo, ['diff', '-M', '-U0', from, to, '--', ...paths])
+  const addedLines: number[] = []
+  const removed: RemovedBlock[] = []
+  let newLine = 0
+  let block: RemovedBlock | null = null
+  for (const line of out.split('\n')) {
+    const h = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/)
+    if (h) {
+      const start = Number(h[1])
+      const count = h[2] === undefined ? 1 : Number(h[2])
+      newLine = start
+      block = { beforeLine: count === 0 ? start + 1 : start, lines: [] }
+      removed.push(block)
+      continue
+    }
+    if (!block) continue
+    if (line.startsWith('-') && !line.startsWith('---')) block.lines.push(line.slice(1))
+    else if (line.startsWith('+') && !line.startsWith('+++')) addedLines.push(newLine++)
+  }
+  return { addedLines, removed: removed.filter((b) => b.lines.length > 0) }
+}
+
+export async function listTree(repo: string, sha: string): Promise<string[]> {
+  return (await git(repo, ['ls-tree', '-r', '--name-only', sha])).split('\n').filter(Boolean)
+}
+
+/** Read many files at one commit with a single `git cat-file --batch`. */
+export function readMany(repo: string, sha: string, paths: string[]): Promise<Map<string, string>> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('git', ['-C', repo, 'cat-file', '--batch'])
+    const chunks: Buffer[] = []
+    proc.stdout.on('data', (c: Buffer) => chunks.push(c))
+    proc.on('error', reject)
+    proc.on('close', () => {
+      const buf = Buffer.concat(chunks)
+      const result = new Map<string, string>()
+      let pos = 0
+      for (const p of paths) {
+        const nl = buf.indexOf(10, pos)
+        if (nl < 0) break
+        const header = buf.subarray(pos, nl).toString()
+        pos = nl + 1
+        const m = header.match(/^\S+ (\w+) (\d+)$/)
+        if (!m) continue // "missing"
+        const size = Number(m[2])
+        if (m[1] === 'blob') result.set(p, buf.subarray(pos, pos + size).toString('utf8'))
+        pos += size + 1
+      }
+      resolve(result)
+    })
+    proc.stdin.end(paths.map((p) => `${sha}:${p}`).join('\n') + '\n')
+  })
+}
+
+// ---------------------------------------------------------------- worktrees and commits (M2)
+
+export async function addWorktree(repo: string, dir: string, branch: string, startPoint: string) {
+  const exists = await tryResolve(repo, `refs/heads/${branch}`)
+  if (exists) await git(repo, ['worktree', 'add', dir, branch])
+  else await git(repo, ['worktree', 'add', '-b', branch, dir, startPoint])
+}
+
+/** Detached, read-only-by-convention checkout of one commit (for agents answering review questions). */
+export async function addDetachedWorktree(repo: string, dir: string, sha: string) {
+  await git(repo, ['worktree', 'add', '--detach', dir, sha])
+}
+
+export async function removeWorktree(repo: string, dir: string) {
+  try {
+    await git(repo, ['worktree', 'remove', '--force', dir])
+  } catch {
+    await git(repo, ['worktree', 'prune']).catch(() => {})
+  }
+}
+
+export async function status(dir: string): Promise<string> {
+  return git(dir, ['status', '--porcelain'])
+}
+
+/** Commit everything in a worktree. Returns the new head sha, or null when nothing changed. */
+export async function commitAll(dir: string, message: string): Promise<string | null> {
+  if (!(await status(dir)).trim()) return null
+  await git(dir, ['add', '-A'])
+  await git(dir, ['-c', 'user.name=Factory', '-c', 'user.email=factory@localhost', 'commit', '-q', '-F', '-'], { input: message })
+  return resolveSha(dir, 'HEAD')
+}
+
+/** Commit only one path in the main repo (factory.yaml editor). */
+export async function commitPath(repo: string, path: string, message: string) {
+  await git(repo, ['add', '--', path])
+  await git(repo, ['commit', '-q', '-m', message, '--', path])
+}
+
+export async function pathStatus(repo: string, path: string): Promise<string> {
+  const out = (await git(repo, ['status', '--porcelain', '--', path])).trim()
+  return out ? out.slice(0, 2).trim().replace('??', '?') : ''
+}
+
+/**
+ * Push a branch. For https remotes the token goes in a one-off header for this command only;
+ * it is never written to git config or disk.
+ */
+export async function push(repo: string, branch: string, token?: string) {
+  const url = await remoteUrl(repo)
+  const args = ['push', '--force-with-lease', 'origin', `${branch}:${branch}`]
+  if (token && url?.startsWith('https://')) {
+    const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
+    const host = new URL(url).origin
+    await git(repo, ['-c', 'credential.helper=', '-c', `http.${host}/.extraheader=AUTHORIZATION: basic ${basic}`, ...args])
+  } else await git(repo, args)
+}
+
+/** Fetch a PR head into a local ref. */
+export async function fetchPull(repo: string, number: number, token?: string): Promise<string> {
+  const ref = `refs/factory/pr/${number}`
+  const url = await remoteUrl(repo)
+  const args = ['fetch', '--quiet', 'origin', `+refs/pull/${number}/head:${ref}`]
+  if (token && url?.startsWith('https://')) {
+    const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
+    await git(repo, ['-c', 'credential.helper=', '-c', `http.${new URL(url).origin}/.extraheader=AUTHORIZATION: basic ${basic}`, ...args])
+  } else await git(repo, args)
+  return ref
+}
+
+export async function fetchBranch(repo: string, branch: string) {
+  await git(repo, ['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]).catch(() => {})
+}

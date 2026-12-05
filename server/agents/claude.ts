@@ -1,0 +1,139 @@
+// The official `claude` CLI in print mode with stream-json output (SPEC §8.1).
+// No tokens are read or stored here: the CLI uses its own login, or an API key passed through env.
+import { spawn } from 'node:child_process'
+import { env } from '../env.ts'
+import { isLimitMessage, parseResetTime } from './limits.ts'
+import { LimitError, type AgentRequest, type AgentResult, type Provider, type UsageReporter } from './types.ts'
+
+const TOOLS = {
+  none: [] as string[],
+  read: ['Read', 'Grep', 'Glob'],
+  edit: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'],
+}
+
+export function claudeArgs(req: AgentRequest): string[] {
+  const tools = TOOLS[req.tools]
+  const args = [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--model', req.model === 'fast' ? env.models.fast : env.models.smart,
+    // Ignore the user's own settings, hooks and MCP servers: runs must be reproducible.
+    '--setting-sources', '',
+    '--strict-mcp-config',
+    '--tools', tools.join(','),
+  ]
+  if (tools.length) args.push('--allowedTools', ...tools)
+  if (req.tools === 'edit') args.push('--permission-mode', 'acceptEdits')
+  if (req.schema) args.push('--json-schema', JSON.stringify(req.schema))
+  if (req.resume) args.push('--resume', req.resume)
+  if (req.system) args.push('--append-system-prompt', req.system)
+  if (!req.persist && !req.resume) args.push('--no-session-persistence')
+  return args
+}
+
+function describeTool(name: string, input: Record<string, any>): string {
+  const target = input.file_path ?? input.path ?? input.pattern ?? input.command ?? ''
+  return `${name} ${String(target).slice(0, 200)}`.trim()
+}
+
+export function createClaude(report: UsageReporter): Provider {
+  let availableCache: { at: number; ok: boolean } | undefined
+
+  return {
+    name: 'claude',
+
+    async available() {
+      if (availableCache && Date.now() - availableCache.at < 60_000) return availableCache.ok
+      const ok = await new Promise<boolean>((resolve) => {
+        const p = spawn(env.claudeBin, ['--version'], { stdio: 'ignore' })
+        p.on('error', () => resolve(false))
+        p.on('close', (code) => resolve(code === 0))
+      })
+      availableCache = { at: Date.now(), ok }
+      return ok
+    },
+
+    run<T>(req: AgentRequest): Promise<AgentResult<T>> {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env }
+      delete childEnv.CLAUDECODE // allow running when the server was itself started from Claude Code
+      if (req.apiKey) childEnv.ANTHROPIC_API_KEY = req.apiKey
+      else delete childEnv.ANTHROPIC_API_KEY // plan runs never fall back to a key by accident
+
+      return new Promise((resolve, reject) => {
+        const proc = spawn(env.claudeBin, claudeArgs(req), { cwd: req.cwd, env: childEnv, signal: req.signal })
+        let buf = ''
+        let err = ''
+        let sessionId = req.resume ?? ''
+        let result: Record<string, any> | undefined
+        let rejectedUntil: number | undefined
+        let lastText = ''
+
+        const handle = (line: string) => {
+          let ev: Record<string, any>
+          try {
+            ev = JSON.parse(line)
+          } catch {
+            return
+          }
+          if (ev.session_id && ev.session_id !== sessionId) {
+            sessionId = ev.session_id
+            req.onSession?.(sessionId)
+          }
+          if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
+            const info = ev.rate_limit_info
+            const windows = Object.values(info.unifiedWindows ?? {}) as { utilization?: number }[]
+            const utils = windows.map((w) => w.utilization).filter((u): u is number => typeof u === 'number')
+            const resetsAt = typeof info.resetsAt === 'number' ? info.resetsAt * 1000 : undefined
+            const limited = info.status === 'rejected'
+            if (limited) rejectedUntil = resetsAt
+            if (!req.apiKey) report('claude', { utilization: utils.length ? Math.max(...utils) * 100 : undefined, resetsAt, limited })
+          } else if (ev.type === 'assistant') {
+            for (const c of ev.message?.content ?? []) {
+              if (c.type === 'text' && c.text) {
+                lastText = c.text
+                req.onLog?.('text', c.text)
+              } else if (c.type === 'tool_use') req.onLog?.('tool', describeTool(c.name, c.input ?? {}))
+            }
+          } else if (ev.type === 'result') result = ev
+        }
+
+        proc.stdout.on('data', (chunk) => {
+          buf += chunk
+          let nl: number
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim()
+            buf = buf.slice(nl + 1)
+            if (line) handle(line)
+          }
+        })
+        proc.stderr.on('data', (c) => (err += c))
+        proc.on('error', (e) => reject(e.name === 'AbortError' ? e : new Error(`could not start claude: ${e.message}`)))
+        proc.on('close', (code) => {
+          if (buf.trim()) handle(buf.trim())
+          const text: string = result?.result ?? lastText
+          const message = String(text || err || `claude exited ${code}`)
+          if (rejectedUntil !== undefined || (result?.is_error && isLimitMessage(message)) || (!result && isLimitMessage(err))) {
+            return reject(new LimitError(`Plan limit reached: ${message.slice(0, 300)}`, rejectedUntil ?? parseResetTime(message), sessionId || undefined))
+          }
+          if (!result) return reject(new Error(`claude exited ${code}: ${(err || lastText).slice(0, 500)}`))
+          if (result.is_error) return reject(new Error(`claude error: ${message.slice(0, 500)}`))
+          const u = result.usage ?? {}
+          const tokens = (u.input_tokens ?? 0) + (u.output_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+          const costUsd = Number(result.total_cost_usd ?? 0)
+          if (!req.apiKey) report('claude', {}, tokens)
+          let data = result.structured_output
+          if (req.schema && data === undefined) {
+            try {
+              data = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''))
+            } catch {
+              return reject(new Error('claude did not return structured output'))
+            }
+          }
+          resolve({ text, data: data as T, sessionId, tokens, costUsd })
+        })
+        proc.stdin.end(req.prompt)
+      })
+    },
+  }
+}

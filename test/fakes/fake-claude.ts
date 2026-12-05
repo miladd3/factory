@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+// Fake `claude` CLI for tests: same stream-json events as the real one (see docs/notes/claude-stream-json.md).
+// Control with FAKE_AGENT_DIR: it reads script.json ([{ kind, nth?, action?, ... }]) and appends each call to calls.jsonl.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+export type Kind = 'spec' | 'implement' | 'review' | 'overview' | 'labels' | 'flow' | 'ask'
+export interface Step {
+  kind: Kind
+  /** Apply only to the nth call of this kind (1-based). Omit for every call. */
+  nth?: number
+  action?: 'limit' | 'error' | 'question' | 'fail_review' | 'empty'
+  /** For limit: reset this many ms from now (omit to give no reset time). */
+  resetInMs?: number
+  /** For implement: files to write (path → content). */
+  writeFiles?: Record<string, string>
+  /** Replace the structured output. */
+  output?: unknown
+  sleepMs?: number
+}
+
+const args = process.argv.slice(2)
+if (args[0] === '--version') {
+  console.log('9.9.9 (fake claude)')
+  process.exit(0)
+}
+const flag = (name: string) => {
+  const i = args.indexOf(name)
+  return i >= 0 ? args[i + 1] : undefined
+}
+const dir = process.env.FAKE_AGENT_DIR ?? '/tmp/fake-agent'
+mkdirSync(dir, { recursive: true })
+const prompt = readFileSync(0, 'utf8')
+const schemaText = flag('--json-schema') ?? ''
+const kind: Kind = schemaText.includes('touchMap') ? 'spec'
+  : schemaText.includes('"status"') ? 'implement'
+  : schemaText.includes('"pass"') ? 'review'
+  : schemaText.includes('overall') ? 'overview'
+  : schemaText.includes('"steps"') ? 'flow'
+  : schemaText.includes('labels') ? 'labels'
+  : 'ask'
+const resume = flag('--resume')
+const session = resume ?? randomUUID()
+
+const callsFile = join(dir, 'calls.jsonl')
+const previous = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
+const nth = previous.filter((c) => c.kind === kind).length + 1
+appendFileSync(callsFile, JSON.stringify({ provider: process.env.FAKE_PROVIDER ?? 'claude', kind, nth, args, cwd: process.cwd(), session, resume, apiKey: !!process.env.ANTHROPIC_API_KEY, prompt: prompt.slice(0, 4000) }) + '\n')
+
+const script: Step[] = existsSync(join(dir, 'script.json')) ? JSON.parse(readFileSync(join(dir, 'script.json'), 'utf8')) : []
+const step: Step = script.find((s) => s.kind === kind && (s.nth === undefined || s.nth === nth)) ?? { kind }
+const control = existsSync(join(dir, 'control.json')) ? JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8')) : {}
+
+const out = (o: unknown) => process.stdout.write(JSON.stringify(o) + '\n')
+const now = Math.floor(Date.now() / 1000)
+
+out({ type: 'system', subtype: 'init', cwd: process.cwd(), session_id: session, tools: [], model: 'fake' })
+
+if (step.sleepMs) await new Promise((r) => setTimeout(r, step.sleepMs))
+
+if (step.action === 'limit') {
+  const reset = step.resetInMs !== undefined ? Math.ceil((Date.now() + step.resetInMs) / 1000) : undefined
+  out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: reset, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 1, resetsAt: reset, status: 'rejected' } } }, session_id: session })
+  out({ type: 'result', subtype: 'success', is_error: true, result: reset ? `Claude AI usage limit reached|${reset}` : "You've hit your limit", session_id: session, usage: {}, total_cost_usd: 0 })
+  process.exit(1)
+}
+if (step.action === 'error') {
+  process.stderr.write('fake claude: something broke\n')
+  process.exit(1)
+}
+
+const utilization = typeof control.utilization === 'number' ? control.utilization : 0.1
+out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: now + 3600, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization, resetsAt: now + 3600, status: 'allowed' } } }, session_id: session })
+
+function write(files: Record<string, string>) {
+  for (const [p, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(process.cwd(), p)), { recursive: true })
+    writeFileSync(join(process.cwd(), p), content)
+    out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: p } }] }, session_id: session })
+  }
+}
+
+let data: unknown
+let text = ''
+switch (kind) {
+  case 'spec':
+    data = { goal: 'Add the feature described in the task.', criteria: ['The feature works as described', 'There is a test for it'],
+      touchMap: [{ path: 'src/billing/feature.ts', why: 'the feature' }, { path: 'src/billing/feature.test.ts', why: 'tests' }] }
+    break
+  case 'implement': {
+    if (step.action === 'question') {
+      data = { status: 'question', question: 'Should refunds also be retried?', summary: '', labels: [] }
+      break
+    }
+    const files = step.writeFiles ?? {
+      'src/billing/feature.ts': `export function feature(n: number): number {\n  return helper(n) + ${nth}\n}\n\nexport function helper(n: number): number {\n  return n * 2\n}\n`,
+      'src/billing/feature.test.ts': `import { feature } from './feature'\n\ntest('feature', () => {\n  expect(feature(1)).toBe(${2 + nth})\n})\n`,
+    }
+    if (step.action !== 'empty') write(files)
+    data = { status: 'done', summary: `Implemented the feature (attempt ${nth}).`,
+      labels: [{ file: 'src/billing/feature.ts', symbol: 'feature', word: 'computes', sentence: 'Computes the feature value from n.' }] }
+    break
+  }
+  case 'review':
+    data = step.action === 'fail_review'
+      ? { pass: false, summary: 'Missing a test for the edge case.', issues: [{ file: 'src/billing/feature.ts', line: 1, severity: 'blocker', text: 'No test for n = 0' }] }
+      : { pass: true, summary: 'Matches the spec.', issues: [] }
+    break
+  case 'overview': {
+    const files = [...prompt.matchAll(/^- (\S+) \(/gm)].map((m) => m[1])
+    data = { overall: 'Retries failed charges and adds tests.', boringSummary: `updated ${files.length} files`,
+      files: files.map((path) => ({ path, summary: `changes ${path.split('/').pop()}`, risky: /types\/payment/.test(path), reason: /types\/payment/.test(path) ? 'changes a public payment type' : '' })) }
+    break
+  }
+  case 'labels': {
+    const syms = [...prompt.matchAll(/^### (\S+) :: (\S+) \(/gm)]
+    const one = prompt.match(/Label this one symbol \(\w+ (\S+) in (\S+)\)/)
+    data = { labels: one ? [{ file: one[2], symbol: one[1], word: 'helps', sentence: `Helps with ${one[1]}.` }]
+      : syms.map((m) => ({ file: m[1], symbol: m[2], word: 'does', sentence: `Does the ${m[2]} work.` })) }
+    break
+  }
+  case 'flow':
+    data = { steps: [
+      { text: 'Checkout totals the cart and charges', file: 'src/checkout/checkout.ts', symbol: 'submitCheckout' },
+      { text: 'Charge retries on gateway errors', file: 'src/billing/charge.ts', symbol: 'chargeCard' },
+      { text: 'Stripe is called with an idempotency key', file: 'src/billing/stripe.ts', symbol: 'createStripeCharge' },
+      { text: 'A refund is issued on failure', file: 'src/billing/stripe.ts', symbol: 'refundCharge' },
+    ] }
+    break
+  case 'ask':
+    text = resume ? 'Follow-up: yes, see `src/billing/charge.ts:12`.' : 'It **retries** up to 3 times.\n\n- see `src/billing/retry.ts:5`'
+    break
+}
+if (step.output !== undefined) data = step.output
+if (data !== undefined) text = JSON.stringify(data)
+out({ type: 'assistant', message: { content: [{ type: 'text', text }] }, session_id: session })
+out({ type: 'result', subtype: 'success', is_error: false, result: text, structured_output: data, session_id: session,
+  usage: { input_tokens: 100, output_tokens: 50 }, total_cost_usd: 0.01 })

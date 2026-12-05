@@ -1,0 +1,60 @@
+// What the rest of the server knows about agents. Providers wrap the official CLIs (SPEC §8.1).
+import type { ProviderName } from '../../shared/types.ts'
+
+export type ToolMode = 'none' | 'read' | 'edit'
+
+export interface AgentRequest {
+  prompt: string
+  cwd: string
+  /** fast = labels/overview; smart = everything else. */
+  model?: 'fast' | 'smart'
+  tools: ToolMode
+  /** JSON schema the final answer must follow. */
+  schema?: object
+  /** Continue this provider session (claude session id / codex thread id). */
+  resume?: string
+  system?: string
+  /** Keep the session on disk so a later call can resume it. */
+  persist?: boolean
+  /** claude only: run on this API key instead of the logged-in plan (on_limit: api_key). */
+  apiKey?: string
+  signal?: AbortSignal
+  onLog?: (kind: 'text' | 'tool', text: string) => void
+  /** Called as soon as the session id is known, so a crash mid-run can still resume it. */
+  onSession?: (id: string) => void
+}
+
+export interface AgentResult<T = unknown> {
+  text: string
+  data: T
+  sessionId: string
+  tokens: number
+  costUsd: number
+}
+
+/** The plan's usage limit was hit. Not an error: the run waits and resumes (SPEC §8.2). */
+export class LimitError extends Error {
+  resetAt?: number
+  sessionId?: string
+  constructor(message: string, resetAt?: number, sessionId?: string) {
+    super(message)
+    this.resetAt = resetAt
+    this.sessionId = sessionId
+  }
+}
+
+export interface UsageSample {
+  /** 0..100 */
+  utilization?: number
+  resetsAt?: number
+  limited?: boolean
+}
+
+export interface Provider {
+  name: ProviderName
+  /** Binary present and logged in. Cached briefly. */
+  available(): Promise<boolean>
+  run<T = unknown>(req: AgentRequest): Promise<AgentResult<T>>
+}
+
+export type UsageReporter = (provider: ProviderName, sample: UsageSample, tokens?: number) => void
