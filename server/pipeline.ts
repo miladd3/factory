@@ -107,7 +107,8 @@ function spec(taskId: number): TaskSpec | undefined {
 function specText(taskId: number): string | undefined {
   const s = spec(taskId)
   if (!s) return undefined
-  return `Task spec (approved by the human):
+  return `Task: ${taskRow(taskId).title}
+Spec (approved by the human):
 Goal: ${s.goal}
 Acceptance criteria:
 ${s.criteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}

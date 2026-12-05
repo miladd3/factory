@@ -8,3 +8,4 @@ prototype/.demo/
 prototype/.factory/
 prototype/web/dist/
 *.log
+e2e/.fixture.json

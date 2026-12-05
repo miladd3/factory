@@ -49,7 +49,15 @@ const nth = previous.filter((c) => c.kind === kind).length + 1
 appendFileSync(callsFile, JSON.stringify({ provider: process.env.FAKE_PROVIDER ?? 'claude', kind, nth, args, cwd: process.cwd(), session, resume, apiKey: !!process.env.ANTHROPIC_API_KEY, prompt: prompt.slice(0, 4000) }) + '\n')
 
 const script: Step[] = existsSync(join(dir, 'script.json')) ? JSON.parse(readFileSync(join(dir, 'script.json'), 'utf8')) : []
-const step: Step = script.find((s) => s.kind === kind && (s.nth === undefined || s.nth === nth)) ?? { kind }
+// Markers in the prompt (from a task title) script one task without touching script.json (used by Playwright):
+// [fake:limit] → first implement call hits the limit (reset in 4 s); [fake:question] → first implement call asks a question.
+const markerLine = prompt.split('\n').find((l) => /\[fake:(limit|question)\]/.test(l))
+const marker = markerLine?.match(/\[fake:(limit|question)\]/)?.[1]
+const firstForMarker = !!markerLine && kind === 'implement' &&
+  !previous.some((c) => c.kind === 'implement' && c.prompt.includes(markerLine))
+const step: Step = firstForMarker
+  ? { kind, action: marker as 'limit' | 'question', resetInMs: 4000 }
+  : script.find((s) => s.kind === kind && (s.nth === undefined || s.nth === nth)) ?? { kind }
 const control = existsSync(join(dir, 'control.json')) ? JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8')) : {}
 
 const out = (o: unknown) => process.stdout.write(JSON.stringify(o) + '\n')

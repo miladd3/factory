@@ -1,7 +1,9 @@
 // The only place that knows how requests are made (FRONTEND.md §4).
 export class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  status: number
+  constructor(status: number, message: string) {
     super(message)
+    this.status = status
   }
 }
 
@@ -13,14 +15,21 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const text = await res.text()
-  const data = text ? JSON.parse(text) : null
-  if (!res.ok) throw new HttpError(res.status, data?.error ?? text)
+  let data: any = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch {
+    data = { error: text }
+  }
+  if (!res.ok) throw new HttpError(res.status, data?.error ?? text ?? res.statusText)
   return data as T
 }
 
 export const getJson = <T>(path: string) => request<T>('GET', path)
 export const postJson = <T>(path: string, body: unknown = {}) => request<T>('POST', path, body)
 export const patchJson = <T>(path: string, body: unknown) => request<T>('PATCH', path, body)
+export const putJson = <T>(path: string, body: unknown) => request<T>('PUT', path, body)
+export const deleteJson = <T>(path: string) => request<T>('DELETE', path)
 
 export function query(params: Record<string, string | number | boolean | undefined>): string {
   const q = new URLSearchParams()

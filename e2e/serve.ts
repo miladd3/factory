@@ -1,0 +1,48 @@
+// Starts Factory for Playwright: throwaway data dir and repos, fake claude/codex CLIs, fake GitHub.
+// Writes the fixture paths to e2e/.fixture.json for the tests.
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { ROOT, addOrigin, git, makeRepo, makeShop, tmp } from '../test/helpers.ts'
+import { startFakeGitHub } from '../test/fakes/fake-github.ts'
+
+const dataDir = tmp('factory-e2e-')
+const PIPELINE_YAML = `version: 1
+agents: { default: claude, spec: claude, implement: claude, review: codex }
+limits: { max_parallel_runs: 2, reserve_for_review: 85%, on_limit: wait, api_key_monthly_cap: 0, max_retries: 2 }
+importance:
+  - path: "src/billing/**/*.test.*"
+    class: boring
+  - path: "src/billing/**"
+    class: important
+  - default: boring
+  - ai_flags: true
+gates: { spec_approval: true, code_review: important_only, merge: human }
+verify:
+  commands: ["test -f src/billing/feature.ts"]
+git: { host: github, branch_prefix: factory/ }
+`
+const fixture: Record<string, unknown> = { dataDir }
+const repos: Record<string, string> = {}
+for (const project of ['desktop', 'mobile']) {
+  const shop = makeShop(join(dataDir, `shop-${project}`))
+  const pipe = makeRepo({ 'factory.yaml': PIPELINE_YAML, 'src/billing/charge.ts': 'export function charge() {\n  return 1\n}\n' }, join(dataDir, `pipe-${project}`))
+  const bare = addOrigin(pipe)
+  git(pipe, 'push', '-q', 'origin', 'main')
+  repos[`me/pipe-${project}`] = bare
+  fixture[project] = { shop, pipe, slug: `me/pipe-${project}` }
+}
+const gh = await startFakeGitHub({ repos, token: 'e2e-token' })
+
+Object.assign(process.env, {
+  PORT: process.env.E2E_PORT ?? '4399',
+  HOST: '127.0.0.1',
+  FACTORY_DATA_DIR: dataDir,
+  FACTORY_CLAUDE_BIN: join(ROOT, 'test/fakes/fake-claude.ts'),
+  FACTORY_CODEX_BIN: join(ROOT, 'test/fakes/fake-codex.ts'),
+  FAKE_AGENT_DIR: join(dataDir, 'agent'),
+  FACTORY_GITHUB_API: gh.url,
+  GITHUB_TOKEN: 'e2e-token',
+  FACTORY_RETRY_BASE_MS: '100',
+})
+writeFileSync(join(ROOT, 'e2e/.fixture.json'), JSON.stringify(fixture, null, 2))
+await import('../server/main.ts')
