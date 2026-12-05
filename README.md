@@ -62,6 +62,11 @@ Server environment variables:
 | `FACTORY_ANTHROPIC_API_KEY` | none | Only for `on_limit: api_key`; passed to the `claude` CLI, never stored |
 | `FACTORY_NOTIFY_URL` | none | Webhook for pause/resume and "needs you" notifications (ntfy-compatible POST) |
 | `FACTORY_WINDOW_TOKENS` | none | Token budget of one plan window, used only when a CLI doesn't report its usage |
+| `FACTORY_ALLOWED_HOSTS` | none | Extra host names (comma separated) the UI may be opened by when no password is set. Without a password, only IP addresses, `localhost` and Tailscale `*.ts.net` names are accepted (protection against DNS rebinding) |
+| `FACTORY_VERIFY_TIMEOUT_MS` | 600000 | Timeout for each verify command (the whole process group is killed) |
+| `FACTORY_PR_POLL_MS` | 120000 | How often Factory checks whether PRs were merged or closed on GitHub |
+
+Agents and verify commands run with Factory's secrets removed from their environment (`GITHUB_TOKEN`, `FACTORY_*`, API keys).
 
 ## Tests
 

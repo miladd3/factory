@@ -58,3 +58,7 @@ Source of truth: SPEC.md v0.2 and FRONTEND.md. The prototype in `/home/milad/Pro
 - `factory.yaml` is read from the repo's working tree (then HEAD, then defaults). The editor writes the file; committing it is a separate, explicit button.
 - Merge: a human clicks Merge in Factory (calls the GitHub merge API), or merges on GitHub and Factory notices.
 - Auth: optional `FACTORY_PASSWORD` (HTTP basic), as in the prototype.
+
+## Status (2026-12-05)
+
+M1–M3 are built and verified: 55 unit and API tests, 12 Playwright scenarios (6 at desktop size, 6 at 390×844 with touch), two real-claude smoke runs, and a Docker container check. Three fresh-context reviews (one per milestone) found a crash, security gaps and correctness bugs; those are fixed with regression tests. What is still open is listed in docs/notes/review-findings.md, and missing end-to-end coverage in docs/notes/e2e-gaps.md.
