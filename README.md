@@ -79,7 +79,11 @@ SHOTS=1 npx playwright test e2e/screens.spec.ts   # screenshot tour into test-re
 
 No test touches real GitHub or spends your plan, except the opt-in smoke test: `node scripts/smoke-real-claude.ts` runs one small task on a throwaway repo with the real `claude` CLI.
 
-## Testing against real GitHub (you run this)
+## Testing against real GitHub
+
+With `gh` logged in (scope `repo`): `node scripts/smoke-real-github.ts`. It creates one private throwaway repository on your account and checks, with the real `claude` CLI and real GitHub: reviewing an outside PR (M1), a task through to a PR that Factory opens and merges (M3), a PR merged on GitHub being noticed, a PR closed on GitHub failing its task, and that the token never lands in the database or logs. The token comes from `gh auth token` into the server's environment only. The script prints the command to delete the repository afterwards.
+
+Doing the same by hand:
 
 Use a throwaway repository you own:
 
