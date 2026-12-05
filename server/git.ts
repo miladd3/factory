@@ -218,9 +218,16 @@ export async function commitAll(dir: string, message: string): Promise<string | 
 }
 
 /** Commit only one path in the main repo (factory.yaml editor). */
-export async function commitPath(repo: string, path: string, message: string) {
+/** Returns false when the file had nothing to commit. */
+export async function commitPath(repo: string, path: string, message: string): Promise<boolean> {
   await git(repo, ['add', '--', path])
-  await git(repo, ['commit', '-q', '-m', message, '--', path])
+  if (!(await git(repo, ['diff', '--cached', '--name-only', '--', path])).trim()) return false
+  await git(repo, ['-c', 'user.name=Factory', '-c', 'user.email=factory@localhost', 'commit', '-q', '-m', message, '--', path])
+  return true
+}
+
+export async function deleteBranch(repo: string, branch: string) {
+  await git(repo, ['branch', '-D', branch]).catch(() => {})
 }
 
 export async function pathStatus(repo: string, path: string): Promise<string> {
@@ -233,24 +240,28 @@ export async function pathStatus(repo: string, path: string): Promise<string> {
  * it is never written to git config or disk.
  */
 export async function push(repo: string, branch: string, token?: string) {
+  await git(repo, ['push', '--force-with-lease', 'origin', `${branch}:${branch}`], { env: await tokenEnv(repo, token) })
+}
+
+/**
+ * For https remotes: the token as a one-off git config entry passed through the environment, so it is
+ * not on the command line (visible in `ps`), not in error messages, and never written to git config.
+ */
+async function tokenEnv(repo: string, token?: string): Promise<NodeJS.ProcessEnv | undefined> {
   const url = await remoteUrl(repo)
-  const args = ['push', '--force-with-lease', 'origin', `${branch}:${branch}`]
-  if (token && url?.startsWith('https://')) {
-    const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
-    const host = new URL(url).origin
-    await git(repo, ['-c', 'credential.helper=', '-c', `http.${host}/.extraheader=AUTHORIZATION: basic ${basic}`, ...args])
-  } else await git(repo, args)
+  if (!token || !url?.startsWith('https://')) return undefined
+  const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
+  return {
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+    GIT_CONFIG_KEY_1: `http.${new URL(url).origin}/.extraheader`, GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${basic}`,
+  }
 }
 
 /** Fetch a PR head into a local ref. */
 export async function fetchPull(repo: string, number: number, token?: string): Promise<string> {
   const ref = `refs/factory/pr/${number}`
-  const url = await remoteUrl(repo)
-  const args = ['fetch', '--quiet', 'origin', `+refs/pull/${number}/head:${ref}`]
-  if (token && url?.startsWith('https://')) {
-    const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
-    await git(repo, ['-c', 'credential.helper=', '-c', `http.${new URL(url).origin}/.extraheader=AUTHORIZATION: basic ${basic}`, ...args])
-  } else await git(repo, args)
+  await git(repo, ['fetch', '--quiet', 'origin', `+refs/pull/${number}/head:${ref}`], { env: await tokenEnv(repo, token) })
   return ref
 }
 

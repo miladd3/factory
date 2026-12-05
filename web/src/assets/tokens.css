@@ -30,6 +30,8 @@
   --color-select: #2b3fcf;
   --color-select-text: #ffffff;
   --color-select-soft: #eceffd;
+  /* A thin rule on a --color-select surface (the hover card). */
+  --color-select-divider: rgb(255 255 255 / 0.25);
   --color-focus: var(--color-select);
 
   --color-important: #c4352a;
@@ -39,6 +41,8 @@
   --color-ok-soft: #e4f4ea;
   --color-warn: #b7791f;
   --color-warn-soft: #fbf1de;
+  /* Dims the page behind a drawer or bottom sheet. */
+  --color-scrim: rgb(0 0 0 / 0.35);
 
   --color-line-added: #e6f5ea;
   --color-line-added-gutter: #b9e3c5;
@@ -69,6 +73,7 @@
     --color-select: #4057e6;
     --color-select-text: #ffffff;
     --color-select-soft: #1d2340;
+    --color-select-divider: rgb(255 255 255 / 0.25);
     --color-focus: #8b9cff;
 
     --color-important: #ff7a6b;
@@ -78,6 +83,7 @@
     --color-ok-soft: #17301f;
     --color-warn: #e8b04b;
     --color-warn-soft: #342812;
+    --color-scrim: rgb(0 0 0 / 0.55);
 
     --color-line-added: #16291c;
     --color-line-added-gutter: #2b5a3a;

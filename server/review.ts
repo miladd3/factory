@@ -46,11 +46,34 @@ interface Overview {
 }
 
 const states = new Map<string, Promise<State>>()
+/** Most reviews kept in memory (each holds a repo index); older ones are rebuilt from SQLite on demand. */
+const MAX_STATES = 8
+
+/** One in-flight promise per key: concurrent callers share it. */
+const inflight = new Map<string, Promise<unknown>>()
+function once<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  let p = inflight.get(key) as Promise<T> | undefined
+  if (!p) {
+    p = fn().finally(() => inflight.delete(key))
+    inflight.set(key, p)
+  }
+  return p
+}
+
+/** Run calls with the same key one after another (Ask on one thread). */
+const chains = new Map<string, Promise<unknown>>()
+function serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = chains.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(fn)
+  chains.set(key, next)
+  next.finally(() => chains.get(key) === next && chains.delete(key)).catch(() => {})
+  return next
+}
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 const MAX_DIFF = 150_000
 
 /** Pipeline hook: a task review was approved or sent back. Set by pipeline.ts (avoids an import cycle). */
-let onDecision: ((taskId: number, decision: Decision, comment?: string) => Promise<void>) | undefined
+let onDecision: ((taskId: number, reviewKey: string, decision: Decision, comment?: string) => Promise<void>) | undefined
 export function setDecisionHandler(fn: typeof onDecision) {
   onDecision = fn
 }
@@ -94,7 +117,17 @@ export async function openPull(input: { repo: string; number: number }, host?: G
   const ref = await git.fetchPull(repo.path, n, env.github.token)
   await git.fetchBranch(repo.path, pr.baseRef)
   const base = (await git.tryResolve(repo.path, `refs/remotes/origin/${pr.baseRef}`)) ? `origin/${pr.baseRef}` : pr.baseRef
-  return openReview({ repo: repo.path, base, head: ref, pr: { number: n, url: pr.url } })
+  const r = await openReview({ repo: repo.path, base, head: ref, pr: { number: n, url: pr.url } })
+  // The PR description is the only spec an outside PR has (SPEC §6.3 Ask context).
+  db.cacheSet(`pr:${r.key}`, { title: pr.title, body: pr.body })
+  const st = await state(r.key)
+  st.intentExtra = prIntent(r.key)
+  return r
+}
+
+function prIntent(key: string): string | undefined {
+  const pr = db.cacheGet<{ title: string; body: string }>(`pr:${key}`)
+  return pr ? `Pull request: ${pr.title}\n${pr.body}`.trim() : undefined
 }
 
 interface ReviewRow { key: string; repo: string; base: string; head: string; base_sha: string; head_sha: string; task_id: number | null; pr_number: number | null; pr_url: string | null }
@@ -107,6 +140,7 @@ function state(key: string): Promise<State> {
     p = build(row)
     states.set(key, p)
     p.catch(() => states.delete(key))
+    while (states.size > MAX_STATES) states.delete(states.keys().next().value!)
   }
   return p
 }
@@ -123,7 +157,10 @@ async function build(row: ReviewRow): Promise<State> {
     repos.config(repo),
   ])
   const index = new SymbolIndex()
-  const codeFiles = tree.filter((p) => !['text', 'yaml'].includes(languageOf(p)) && !p.includes('node_modules/')).slice(0, 4000)
+  // Changed files first, so the cap never drops the files under review.
+  const changedPaths = new Set(names.map((n) => n.path))
+  const code = tree.filter((p) => !['text', 'yaml'].includes(languageOf(p)) && !p.includes('node_modules/'))
+  const codeFiles = [...code.filter((p) => changedPaths.has(p)), ...code.filter((p) => !changedPaths.has(p))].slice(0, 4000)
   for (const [p, c] of await git.readMany(repo, headSha, codeFiles)) index.add(p, c)
 
   const files: State['files'] = []
@@ -144,7 +181,7 @@ async function build(row: ReviewRow): Promise<State> {
     taskId: row.task_id ?? undefined, pr: row.pr_number ? { number: row.pr_number, url: row.pr_url ?? '' } : undefined,
     aiStatus: 'pending', labelsStatus: 'pending',
   }
-  st.intentExtra = st.taskId ? taskContext?.(st.taskId) : undefined
+  st.intentExtra = st.taskId ? taskContext?.(st.taskId) : prIntent(row.key)
   void runOverview(st)
   void runLabels(st)
   return st
@@ -211,6 +248,14 @@ export function recent() {
     'SELECT repo, base, head, created_at AS at, task_id, pr_number FROM reviews ORDER BY created_at DESC LIMIT 10')
 }
 
+/** Every file gets a share of the budget, so files late in a big diff are still judged. */
+export function diffForPrompt(diff: string, max: number): string {
+  if (diff.length <= max) return diff
+  const parts = diff.split(/^(?=diff --git )/m)
+  const share = Math.max(1500, Math.floor(max / parts.length))
+  return parts.map((p) => (p.length > share ? `${p.slice(0, share)}\n… (diff of this file cut, ${p.length - share} more characters)\n` : p)).join('')
+}
+
 function intent(st: State): string {
   const commits = st.commits.map((c) => `- ${c.subject}${c.body ? `\n  ${c.body.replace(/\n/g, '\n  ')}` : ''}`).join('\n') || '(no commit messages)'
   return st.intentExtra ? `${st.intentExtra}\n\nCommits:\n${commits}` : commits
@@ -239,7 +284,7 @@ Changed files and the class given by the repo's rules:
 ${st.files.map((f) => `- ${f.path} (${f.status}, +${f.additions} -${f.deletions}, rule: ${f.ruleClass})`).join('\n')}
 
 Diff:
-${st.diff.slice(0, MAX_DIFF)}
+${diffForPrompt(st.diff, MAX_DIFF)}
 
 Return:
 - overall: 1-2 sentences on what this change does.
@@ -281,7 +326,7 @@ export async function storeAgentLabels(repo: string, sha: string, labels: { file
     for (const l of ls) {
       const d = defs.find((x) => x.name === l.symbol)
       if (!d || !l.word || !l.sentence) continue
-      const label: SymbolLabel = { file, symbol: l.symbol, word: l.word.split(/\s+/)[0].toLowerCase(), sentence: l.sentence, change: 'changed', source: 'agent' }
+      const label: SymbolLabel = { file, symbol: l.symbol, word: oneWord(l.word), sentence: l.sentence, change: 'changed', source: 'agent' }
       db.cacheSet(labelKey(file, d.name, sliceLines(content, d.startLine, d.endLine)), label)
     }
   }
@@ -292,6 +337,8 @@ const LABEL_SCHEMA = {
   properties: { labels: { type: 'array', items: { type: 'object', required: ['file', 'symbol', 'word', 'sentence'],
     properties: { file: { type: 'string' }, symbol: { type: 'string' }, word: { type: 'string' }, sentence: { type: 'string' } } } } },
 }
+const oneWord = (w: string) => w.trim().split(/\s+/)[0].toLowerCase()
+
 export const LABEL_RULES = `For each symbol give:
 - word: ONE lowercase verb or noun saying what it does (e.g. pays, validates, retries, config, dto).
 - sentence: one plain sentence (max 20 words) on what it does. No filler, no "This function".`
@@ -301,15 +348,18 @@ async function runLabels(st: State) {
   const todo = [...st.changed.values()].flat().filter((s) => !db.cacheGet(keyOf(st, s)))
   if (todo.length === 0) return void (st.labelsStatus = 'done')
   try {
-    const code = todo.slice(0, 80).map((s) =>
-      `### ${s.file} :: ${s.name} (${s.kind}, ${s.change})\n${sliceLines(st.index.files.get(s.file) ?? '', s.startLine, Math.min(s.endLine, s.startLine + 60))}`).join('\n\n')
-    const { data } = await background<{ labels: { file: string; symbol: string; word: string; sentence: string }[] }>(st, {
-      model: 'fast', tools: 'none', cwd: st.ref.repo, schema: LABEL_SCHEMA,
-      prompt: `Label symbols touched by a code change so a reviewer can skim it.\n\nIntent:\n${intent(st)}\n\n${LABEL_RULES}\n\nSymbols:\n\n${code}`,
-    })
-    for (const l of data.labels) {
-      const s = todo.find((t) => t.file === l.file && t.name === l.symbol)
-      if (s) db.cacheSet(keyOf(st, s), { ...l, change: s.change, source: 'pass' } satisfies SymbolLabel)
+    for (let i = 0; i < todo.length; i += 60) {
+      const batch = todo.slice(i, i + 60)
+      const code = batch.map((s) =>
+        `### ${s.file} :: ${s.name} (${s.kind}, ${s.change})\n${sliceLines(st.index.files.get(s.file) ?? '', s.startLine, Math.min(s.endLine, s.startLine + 60))}`).join('\n\n')
+      const { data } = await background<{ labels: { file: string; symbol: string; word: string; sentence: string }[] }>(st, {
+        model: 'fast', tools: 'none', cwd: st.ref.repo, schema: LABEL_SCHEMA,
+        prompt: `Label symbols touched by a code change so a reviewer can skim it.\n\nIntent:\n${intent(st)}\n\n${LABEL_RULES}\n\nSymbols:\n\n${code}`,
+      })
+      for (const l of data.labels ?? []) {
+        const s = batch.find((t) => t.file === l.file && t.name === l.symbol)
+        if (s && l.word) db.cacheSet(keyOf(st, s), { ...l, word: oneWord(l.word), change: s.change, source: 'pass' } satisfies SymbolLabel)
+      }
     }
     st.labelsStatus = 'done'
   } catch (e) {
@@ -337,6 +387,7 @@ export async function fileView(key: string, path: string): Promise<FileView> {
     return { path, language: f.language, content: '', addedLines: [], removed: [{ beforeLine: 1, lines: old.split('\n') }], symbols: [], knownSymbols: [] }
   }
   const content = st.index.files.get(path) ?? (await git.fileAt(st.ref.repo, st.headSha, path)) ?? ''
+  if (content.includes('\0')) return { path, language: 'text', content: '', addedLines: [], removed: [], symbols: [], knownSymbols: [], binary: true }
   const { addedLines, removed } = f.status === 'unchanged'
     ? { addedLines: [], removed: [] }
     : await git.lineChanges(st.ref.repo, st.baseSha, st.headSha, path, 'oldPath' in f ? f.oldPath : undefined)
@@ -362,15 +413,18 @@ export async function hover(key: string, file: string, name: string, generate: b
   const lk = keyOf(st, d)
   let label = db.cacheGet<SymbolLabel>(lk)
   if (!label && generate) {
-    const { data } = await interactive<{ labels: { word: string; sentence: string }[] }>(st.cfg.agents.default, {
-      model: 'fast', tools: 'none', cwd: st.ref.repo, schema: LABEL_SCHEMA,
-      prompt: `${LABEL_RULES}\n\nLabel this one symbol (${d.kind} ${d.name} in ${d.file}):\n\n${st.index.body(d).slice(0, 8000)}`,
+    // Hovering over the same name from two places makes one AI call, not two.
+    label = await once(lk, async () => {
+      const { data } = await interactive<{ labels: { word: string; sentence: string }[] }>(st.cfg.agents.default, {
+        model: 'fast', tools: 'none', cwd: st.ref.repo, schema: LABEL_SCHEMA,
+        prompt: `${LABEL_RULES}\n\nLabel this one symbol (${d.kind} ${d.name} in ${d.file}):\n\n${st.index.body(d).slice(0, 8000)}`,
+      })
+      const l = data.labels?.[0]
+      if (!l?.word) return undefined
+      const made: SymbolLabel = { file: d.file, symbol: d.name, word: oneWord(l.word), sentence: l.sentence, change, source: 'on_demand' }
+      db.cacheSet(lk, made)
+      return made
     })
-    const l = data.labels[0]
-    if (l) {
-      label = { file: d.file, symbol: d.name, word: l.word, sentence: l.sentence, change, source: 'on_demand' }
-      db.cacheSet(lk, label)
-    }
   }
   return { symbol: name, definedIn: { file: d.file, line: d.startLine }, change, label: label ? { ...label, change } : undefined }
 }
@@ -378,13 +432,15 @@ export async function hover(key: string, file: string, name: string, generate: b
 // ---------------------------------------------------------------- Ask and flow
 
 /** Detached checkout of the head commit so agents with read tools see the right code. */
-async function readWorktree(st: State): Promise<string> {
+function readWorktree(st: State): Promise<string> {
   const dir = resolve(env.worktreeDir, `review-${st.headSha.slice(0, 12)}`)
-  if (!existsSync(dir)) {
-    mkdirSync(env.worktreeDir, { recursive: true })
-    await git.addDetachedWorktree(st.ref.repo, dir, st.headSha)
-  }
-  return dir
+  return once(`worktree:${dir}`, async () => {
+    if (!existsSync(dir)) {
+      mkdirSync(env.worktreeDir, { recursive: true })
+      await git.addDetachedWorktree(st.ref.repo, dir, st.headSha)
+    }
+    return dir
+  })
 }
 
 function fileDiff(st: State, path: string): string {
@@ -406,6 +462,11 @@ export async function ask(key: string, input: { threadId?: number; file: string;
   const st = await state(key)
   const id = input.threadId ?? db.run('INSERT INTO ask_threads (review_key, file, symbol, messages, updated_at) VALUES (?, ?, ?, ?, ?)',
     key, input.file, input.symbol, '[]', db.now())
+  // Two questions on one thread (phone and laptop) run one after another: both answers are kept.
+  return serial(`thread:${id}`, () => askInThread(st, key, id, input))
+}
+
+async function askInThread(st: State, key: string, id: number, input: { file: string; symbol: string; question: string }): Promise<AskThread> {
   const row = db.get<ThreadRow>('SELECT * FROM ask_threads WHERE id = ? AND review_key = ?', id, key)
   if (!row) throw new HttpError(404, 'thread not found')
   const messages = [...JSON.parse(row.messages), { role: 'user' as const, text: input.question, at: db.now() }]
@@ -479,7 +540,8 @@ export function verifySteps(index: SymbolIndex, raw: { text: string; file: strin
     else if (!reachable) note = `no earlier step calls \`${name}\``
     steps.push({ n: i + 1, text: s.text, file, symbol: name, exists, reachable, verified: exists && reachable, line: here?.startLine, note })
     if (here && reachable) path.push(here)
-    if (index.files.has(file)) files.push(file)
+    // An entry step (the first) or a verified step's file can call later steps from its top level.
+    if (index.files.has(file) && (i === 0 || (exists && reachable))) files.push(file)
   }
   return steps
 }
@@ -531,12 +593,16 @@ export async function decide(key: string, decision: Decision, comment?: string) 
   if (decision !== 'approved' && decision !== 'changes_requested') throw new HttpError(400, 'decision must be approved or changes_requested')
   const r = await getReview(key)
   if (decision === 'approved') {
+    // The AI may still raise a boring file to important (SPEC §7): wait for it before the gate counts files.
+    if (r.aiStatus === 'pending' && r.gate === 'important_only' && (await state(key)).cfg.importance.ai_flags)
+      throw new HttpError(409, 'the AI is still checking which files are important; try again in a moment')
     const pending = r.files.filter((f) => mustReview(f, r.gate) && !f.reviewed)
     if (pending.length) throw new HttpError(400, `review these files first: ${pending.map((f) => f.path).join(', ')}`)
   }
+  // A task's decision moves the pipeline (push, PR); the approval is recorded only once that worked.
+  if (r.taskId && onDecision) await onDecision(r.taskId, key, decision, comment)
   db.run('INSERT INTO approvals (task_id, review_key, gate, decision, comment, at) VALUES (?, ?, ?, ?, ?, ?)',
     r.taskId ?? null, key, 'code_review', decision, comment?.trim() || null, db.now())
-  if (r.taskId && onDecision) await onDecision(r.taskId, decision, comment)
   return getReview(key)
 }
 

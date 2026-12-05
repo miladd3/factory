@@ -126,6 +126,8 @@ export interface FileView {
   symbols: SymbolInfo[]
   /** Identifiers in this file that code intel can resolve (hoverable). */
   knownSymbols: string[]
+  /** Binary content is not shown. */
+  binary?: boolean
 }
 
 export interface SymbolLabel {

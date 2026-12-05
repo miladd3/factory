@@ -154,8 +154,8 @@ export function validate(raw: unknown): { config: FactoryConfig; problems: strin
 
   const v = r.verify ?? {}
   if (v.commands !== undefined) {
-    if (Array.isArray(v.commands) && v.commands.every((c: unknown) => typeof c === 'string')) cfg.verify.commands = v.commands
-    else problems.push('verify.commands: expected a list of shell commands')
+    if (Array.isArray(v.commands) && v.commands.every((c: unknown) => typeof c === 'string' && c.trim())) cfg.verify.commands = v.commands
+    else problems.push('verify.commands: expected a list of non-empty shell commands')
   }
 
   const gi = r.git ?? {}

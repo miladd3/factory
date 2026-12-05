@@ -14,7 +14,7 @@ db.exec(`
     github TEXT, default_branch TEXT NOT NULL, created_at TEXT NOT NULL);
 
   CREATE TABLE IF NOT EXISTS tasks (
-    id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL REFERENCES repos(id),
+    id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL REFERENCES repos(id),
     title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
     base TEXT NOT NULL, branch TEXT, worktree TEXT, limit_until INTEGER,
     question TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,

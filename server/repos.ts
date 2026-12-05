@@ -106,6 +106,7 @@ export async function saveConfig(repoId: number, input: { text?: string; config?
   const { problems } = parseConfig(text)
   if (problems.length) throw new HttpError(400, problems.join('\n'))
   await writeFile(join(repo.path, 'factory.yaml'), text.endsWith('\n') ? text : text + '\n')
+  // Nothing to commit (unchanged file) is fine, not an error.
   if (input.commit) await git.commitPath(repo.path, 'factory.yaml', 'factory: update factory.yaml')
   return readConfig(repo.path)
 }

@@ -19,7 +19,9 @@ export function useReview() {
     return r.gate === 'all' ? r.files : important.value
   })
   const reviewedCount = computed(() => required.value.filter((f) => f.reviewed).length)
-  const canApprove = computed(() => required.value.length === reviewedCount.value)
+  /** The AI may still raise boring files to important (SPEC §7); the server refuses Approve until it's done. */
+  const waitingForAi = computed(() => review.value?.gate === 'important_only' && review.value.aiStatus === 'pending')
+  const canApprove = computed(() => !waitingForAi.value && required.value.length === reviewedCount.value)
 
   function poll() {
     clearTimeout(timer)
@@ -60,7 +62,7 @@ export function useReview() {
     poll()
   }
 
-  return { review, error, loading, important, boring, required, reviewedCount, canApprove, open, update, decide, retryAi }
+  return { review, error, loading, important, boring, required, reviewedCount, canApprove, waitingForAi, open, update, decide, retryAi }
 }
 
 export function useFileView(key: () => string | undefined) {
@@ -69,20 +71,28 @@ export function useFileView(key: () => string | undefined) {
   const loading = ref(false)
   const error = ref<string | null>(null)
 
+  /** Bumped per load, so a slow answer for an earlier file can't replace the latest one. */
+  let latest = 0
+
   async function load(path: string) {
     const k = key()
     if (!k) return
+    const token = ++latest
     error.value = null
-    if (cache.has(path)) return void (view.value = cache.get(path)!)
+    if (cache.has(path)) {
+      loading.value = false
+      view.value = cache.get(path)!
+      return
+    }
     loading.value = true
     try {
       const v = await getJson<FileView>(`/reviews/${k}/file?${query({ path })}`)
       cache.set(path, v)
-      view.value = v
+      if (token === latest) view.value = v
     } catch (e) {
-      error.value = (e as Error).message
+      if (token === latest) error.value = (e as Error).message
     } finally {
-      loading.value = false
+      if (token === latest) loading.value = false
     }
   }
   return { view, loading, error, load }

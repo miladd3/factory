@@ -8,6 +8,8 @@ export const env = {
   host: process.env.HOST ?? '127.0.0.1',
   /** Optional single password (SPEC §3). HTTP basic auth, any user name. */
   password: process.env.FACTORY_PASSWORD,
+  /** Extra host names the UI may be reached by when no password is set (comma separated). */
+  allowedHosts: (process.env.FACTORY_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
   dataDir,
   dbFile: resolve(process.env.FACTORY_DB ?? `${dataDir}/factory.db`),
   worktreeDir: resolve(process.env.FACTORY_WORKTREES ?? `${dataDir}/worktrees`),
@@ -32,6 +34,8 @@ export const env = {
   },
   /** Optional webhook for pause/resume notifications (ntfy-compatible POST). */
   notifyUrl: process.env.FACTORY_NOTIFY_URL || undefined,
+  /** How often to check whether PRs were merged or closed on GitHub, ms. */
+  prPollMs: Number(process.env.FACTORY_PR_POLL_MS ?? 120_000),
   /** Timeout for each verify command, ms. */
   verifyTimeoutMs: Number(process.env.FACTORY_VERIFY_TIMEOUT_MS ?? 10 * 60_000),
   /** Base gap for retrying real errors, ms (tests set it low). */

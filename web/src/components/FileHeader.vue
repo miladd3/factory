@@ -48,6 +48,10 @@ const emit = defineEmits<{ toggleClass: []; toggleReviewed: [] }>()
   user-select: none;
 }
 .file-header-reviewed--done { border-color: var(--color-ok); color: var(--color-ok); background: var(--color-ok-soft); }
+@media (max-width: 760px), (pointer: coarse) {
+  .file-header-class { display: inline-flex; align-items: center; min-height: 36px; }
+  .file-header-reviewed { min-height: 36px; }
+}
 .file-header-summary { margin: 0; font-size: var(--text-sm); }
 .file-header-reason {
   margin: 0;

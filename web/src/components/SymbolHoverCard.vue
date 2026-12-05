@@ -51,7 +51,7 @@ const CHANGE_TEXT: Record<ChangeKind, string> = { added: 'added by this change',
   justify-content: space-between;
   gap: var(--space-2);
   padding-top: var(--space-2);
-  border-top: 1px solid rgb(255 255 255 / 0.25);
+  border-top: 1px solid var(--color-select-divider);
   font-size: var(--text-xs);
 }
 .symbol-hover-card-change { font-weight: 700; }

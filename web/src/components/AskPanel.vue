@@ -10,6 +10,8 @@ const props = defineProps<{
   threads: AskThread[]
   sending: boolean
   pendingQuestion: string | null
+  /** Set when the pending question couldn't be sent. */
+  sendError?: string | null
   /** Increments each time the user asks to focus the input. */
   focusRequest: number
   /** What the active symbol does, shown under its name (hover isn't available on touch screens). */
@@ -49,7 +51,7 @@ watch(() => props.focusRequest, async () => {
   if (input.value?.isConnected) focusInput()
 })
 
-watch(() => [props.thread?.messages.length, props.pendingQuestion], async () => {
+watch(() => [props.thread?.messages.length, props.pendingQuestion, props.sendError], async () => {
   await nextTick()
   scroller.value?.scrollTo({ top: scroller.value.scrollHeight, behavior: 'smooth' })
 })
@@ -83,6 +85,7 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion], async () => 
             v-if="pendingQuestion && !thread?.messages.some((m) => m.text === pendingQuestion)"
             class="ask-panel-question"
           >{{ pendingQuestion }}</p>
+          <p v-if="sendError" class="ask-panel-error">Could not ask: {{ sendError }}</p>
           <p v-if="sending" class="ask-panel-thinking">Reading the code…</p>
           <div v-if="!thread && !sending" class="ask-panel-suggestions">
             <button v-for="s in SUGGESTIONS" :key="s" class="ask-panel-suggestion" type="button" @click="submit(s)">{{ s }}</button>
@@ -183,6 +186,17 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion], async () => 
   color: inherit;
   cursor: pointer;
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .ask-panel-dismiss,
+  .ask-panel-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 36px;
+    min-height: 36px;
+    margin: -6px -8px -6px 0;
+  }
+}
 .ask-panel-heading {
   margin: 0;
   font-family: var(--font-name);
@@ -216,6 +230,7 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion], async () => 
   & :deep(pre) { margin: 0 0 var(--space-2); padding: var(--space-2); background: var(--color-surface-2); overflow-x: auto; }
   & :deep(pre code) { padding: 0; background: none; }
 }
+.ask-panel-error { margin: 0; color: var(--color-important); font-size: var(--text-sm); }
 .ask-panel-thinking { margin: 0; color: var(--color-text-muted); font-size: var(--text-sm); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.4; } }
 .ask-panel-suggestions { display: flex; flex-direction: column; gap: var(--space-2); }

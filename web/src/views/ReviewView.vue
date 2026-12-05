@@ -16,7 +16,7 @@ import type { Decision, FlowStep } from '@shared/types'
 
 const route = useRoute()
 const router = useRouter()
-const { review, error, loading, important, boring, required, reviewedCount, canApprove, open, update, decide, retryAi } = useReview()
+const { review, error, loading, important, boring, required, reviewedCount, canApprove, waitingForAi, open, update, decide, retryAi } = useReview()
 const key = () => review.value?.key
 const fileView = useFileView(key)
 const hover = useHover(key)
@@ -128,6 +128,7 @@ function toggleClass() {
         :reviewed-count="reviewedCount"
         :required-count="required.length"
         :can-approve="canApprove"
+        :waiting-for-ai="waitingForAi"
         :error="decideError"
         @decide="onDecide"
         @retry="retryAi"
@@ -185,8 +186,9 @@ function toggleClass() {
             <code>{{ selectedPath }}</code> isn't changed by this branch. It's shown for context.
           </div>
           <p v-if="fileView.error.value" class="review-view-status review-view-status--error">{{ fileView.error.value }}</p>
+          <p v-if="fileView.view.value?.binary" class="review-view-unchanged review-view-binary">Binary file, not shown.</p>
           <CodeView
-            v-if="fileView.view.value"
+            v-else-if="fileView.view.value"
             ref="codeView"
             class="review-view-code"
             :file="fileView.view.value"
@@ -203,6 +205,7 @@ function toggleClass() {
           :threads="ask.threads.value"
           :sending="ask.sending.value"
           :pending-question="ask.pendingQuestion.value"
+          :send-error="ask.sendError.value"
           :focus-request="ask.focusRequest.value"
           :label="activeLabel"
           @send="ask.send"
@@ -237,6 +240,7 @@ function toggleClass() {
 .review-view-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .review-view-code { flex: 1; }
 .review-view-unchanged {
+  margin: 0;
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--color-border);
   background: var(--color-surface);
@@ -308,7 +312,7 @@ function toggleClass() {
     transition: transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .review-view-body--sheet .review-view-ask { transform: none; }
-  .review-view-ask :deep(.ask-panel-dismiss) { display: inline-block; }
+  .review-view-ask :deep(.ask-panel-dismiss) { display: inline-flex; }
 
   .review-view-scrim {
     display: block;
@@ -316,7 +320,7 @@ function toggleClass() {
     inset: 0;
     z-index: 2;
     border: none;
-    background: rgb(0 0 0 / 0.35);
+    background: var(--color-scrim);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.2s;

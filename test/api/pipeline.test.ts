@@ -2,7 +2,7 @@
 // on_limit modes, verify, PR creation on the fake GitHub, merge, restart recovery, config editing.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addOrigin, git, makeRepo, startServer, waitFor, type TestServer } from '../helpers.ts'
 import { startFakeGitHub } from '../fakes/fake-github.ts'
@@ -58,7 +58,11 @@ const until = (s: TestServer, id: number, state: string, ms = 15_000) =>
   }, ms, () => `task ${id} never reached ${state}\n${s.output().slice(-2000)}`)
 
 async function approveReview(s: TestServer, key: string) {
-  const r = await s.api<Review>('GET', `/api/reviews/${key}`)
+  // Approve waits for the AI pass that may flag more files as important.
+  const r = await waitFor(async () => {
+    const x = await s.api<Review>('GET', `/api/reviews/${key}`)
+    return x.aiStatus !== 'pending' && x
+  })
   for (const f of r.files.filter((x) => x.class === 'important')) await s.api('PATCH', `/api/reviews/${key}/files`, { path: f.path, reviewed: true })
   return s.api<Review>('POST', `/api/reviews/${key}/decision`, { decision: 'approved' })
 }
@@ -142,6 +146,18 @@ test('plan limit: run pauses, then resumes the same session at the reset time (S
   assert.ok(events.some((e) => /Resuming implement/.test(e.text)))
   assert.match(s.output(), /\[notify\] Paused for plan limit/)
   assert.match(s.output(), /\[notify\] Resumed/)
+})
+
+test('codex at the plan limit pauses and resumes its own thread', async () => {
+  const { s, repo, repoId } = await setup({ specGate: false })
+  writeFileSync(join(repo, 'factory.yaml'), readFileSync(join(repo, 'factory.yaml'), 'utf8').replace('implement: claude', 'implement: codex'))
+  s.script([{ kind: 'implement', nth: 1, action: 'limit', resetInMs: 1500 }])
+  const t = await s.api<Task>('POST', '/api/tasks', { repoId, title: 'Codex limited', start: true })
+  await waitFor(async () => (await task(s, t.id)).runs.some((r) => r.status === 'waiting_limit' && r.agent === 'codex'))
+  await until(s, t.id, 'awaiting_review')
+  const impl = s.calls().filter((c) => c.kind === 'implement')
+  assert.deepEqual(impl.map((c) => c.provider), ['codex', 'codex'])
+  assert.ok(impl[1].resume, 'the second turn ran on a resumed thread (thread/resume)')
 })
 
 test('plan limit without a reset time waits with a growing gap', async () => {

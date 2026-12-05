@@ -94,7 +94,7 @@ onMounted(async () => {
 
       <section v-if="recent.length" class="review-start-view-recent">
         <h2 class="review-start-view-recent-title">Recent</h2>
-        <button v-for="r in recent" :key="r.repo + r.head" class="review-start-view-recent-item" type="button" @click="openRecent(r)">
+        <button v-for="(r, i) in recent" :key="`${r.repo}|${r.head}|${r.pr_number ?? ''}|${r.at}|${i}`" class="review-start-view-recent-item" type="button" @click="openRecent(r)">
           <code>{{ r.pr_number ? `PR #${r.pr_number}` : r.head }}</code>
           <span>{{ r.task_id ? `task #${r.task_id}, ` : '' }}{{ r.repo }}</span>
         </button>

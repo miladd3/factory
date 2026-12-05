@@ -2,10 +2,12 @@
 // One app-server process per call. No tokens are read or stored: codex uses its own login.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { env } from '../env.ts'
+import { safeEnv } from '../childenv.ts'
+import { strictSchema } from './schema.ts'
 import { isLimitMessage, parseResetTime } from './limits.ts'
 import { LimitError, type AgentRequest, type AgentResult, type Provider, type UsageReporter } from './types.ts'
 
-const LIMIT_CODES = new Set(['usageLimitExceeded', 'rateLimitExceeded'])
+const LIMIT_CODES = new Set(['usageLimitExceeded'])
 
 interface Rpc {
   request<T = any>(method: string, params?: unknown): Promise<T>
@@ -16,7 +18,8 @@ interface Rpc {
 }
 
 function startServer(cwd: string, signal?: AbortSignal): Rpc {
-  const proc = spawn(env.codexBin, ['app-server'], { cwd, env: process.env, signal })
+  const proc = spawn(env.codexBin, ['app-server'], { cwd, env: safeEnv({ OPENAI_API_KEY: process.env.OPENAI_API_KEY }), signal })
+  proc.stdin.on('error', () => {}) // a codex that exits early must not crash the server (EPIPE)
   let nextId = 1
   let buf = ''
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>()
@@ -41,7 +44,8 @@ function startServer(cwd: string, signal?: AbortSignal): Rpc {
       if (msg.id !== undefined && msg.method) {
         // Server → client request. We run unattended: decline anything that asks for approval.
         const m: string = msg.method
-        if (m.endsWith('requestApproval')) write({ id: msg.id, result: { decision: 'decline' } })
+        if (m === 'item/permissions/requestApproval') write({ id: msg.id, error: { code: -32601, message: 'declined: Factory runs unattended' } })
+        else if (m.endsWith('requestApproval')) write({ id: msg.id, result: { decision: 'decline' } })
         else if (m === 'execCommandApproval' || m === 'applyPatchApproval') write({ id: msg.id, result: { decision: 'abort' } })
         else if (m === 'mcpServer/elicitation/request') write({ id: msg.id, result: { action: 'decline', content: null, _meta: null } })
         else write({ id: msg.id, error: { code: -32601, message: 'unsupported' } })
@@ -87,14 +91,18 @@ async function handshake(rpc: Rpc) {
   rpc.notify('initialized')
 }
 
-/** RateLimitSnapshot → our usage sample. resetsAt is unix seconds. */
-function fromSnapshot(s: any) {
-  const windows = [s?.primary, s?.secondary].filter(Boolean) as { usedPercent?: number; resetsAt?: number | null }[]
-  const used = windows.map((w) => w.usedPercent).filter((n): n is number => typeof n === 'number')
-  const resets = windows.map((w) => w.resetsAt).filter((n): n is number => typeof n === 'number')
+/**
+ * RateLimitSnapshot → our usage sample (resetsAt is unix seconds). The fullest window decides, and its reset
+ * time goes with it: a full 5-hour window resumes at the 5-hour reset, not at the weekly one.
+ */
+export function fromSnapshot(s: any) {
+  const windows = ([s?.primary, s?.secondary].filter(Boolean) as { usedPercent?: number; resetsAt?: number | null }[])
+    .filter((w) => typeof w.usedPercent === 'number')
+    .sort((a, b) => b.usedPercent! - a.usedPercent!)
+  const top = windows[0]
   return {
-    utilization: used.length ? Math.max(...used) : undefined,
-    resetsAt: resets.length ? Math.max(...resets) * 1000 : undefined,
+    utilization: top?.usedPercent,
+    resetsAt: typeof top?.resetsAt === 'number' ? top.resetsAt * 1000 : undefined,
     limited: !!s?.rateLimitReachedType,
   }
 }
@@ -162,7 +170,8 @@ export function createCodex(report: UsageReporter): Provider {
               } else if (it.type === 'commandExecution') req.onLog?.('tool', `Bash ${String(it.command ?? '').slice(0, 200)}`)
               else if (it.type === 'fileChange') req.onLog?.('tool', `Edit ${(it.changes ?? []).map((c: any) => c.path).join(', ')}`)
             } else if (method === 'thread/tokenUsage/updated') {
-              tokens = p.tokenUsage?.total?.totalTokens ?? tokens
+              // `last` is this turn; `total` would count a resumed thread's earlier turns again.
+              tokens += p.tokenUsage?.last?.totalTokens ?? 0
             } else if (method === 'account/rateLimits/updated') {
               lastSnapshot = { ...lastSnapshot, ...p.rateLimits }
               report('codex', fromSnapshot(lastSnapshot))
@@ -174,7 +183,7 @@ export function createCodex(report: UsageReporter): Provider {
         await rpc.request('turn/start', {
           threadId,
           input: [{ type: 'text', text: req.prompt, text_elements: [] }],
-          ...(req.schema ? { outputSchema: req.schema } : {}),
+          ...(req.schema ? { outputSchema: strictSchema(req.schema) } : {}),
         })
         const end = await done
         report('codex', {}, tokens)

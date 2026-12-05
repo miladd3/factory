@@ -80,9 +80,12 @@ async function toggleNotify() {
 
 @media (max-width: 760px) {
   .app-bar { flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); }
-  .app-bar-link { min-height: 36px; }
   .app-bar-side { margin-left: 0; flex-basis: 100%; justify-content: space-between; }
   .app-bar-usage { overflow-x: auto; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .app-bar-logo { width: 36px; height: 36px; }
+  .app-bar-link { min-height: 36px; }
   .app-bar-notify { min-height: 36px; }
 }
 </style>

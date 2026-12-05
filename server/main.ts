@@ -6,7 +6,7 @@ import * as pipeline from './pipeline.ts'
 
 await initCodeIntel()
 pipeline.recover()
-setInterval(() => void pipeline.pollMerged(), 120_000).unref()
+setInterval(() => void pipeline.pollMerged(), env.prPollMs).unref()
 
 createApp().listen(env.port, env.host, () => {
   console.log(`factory on http://${env.host}:${env.port}  (data: ${env.dataDir})`)

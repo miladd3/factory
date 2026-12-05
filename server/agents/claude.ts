@@ -2,6 +2,8 @@
 // No tokens are read or stored here: the CLI uses its own login, or an API key passed through env.
 import { spawn } from 'node:child_process'
 import { env } from '../env.ts'
+import { safeEnv } from '../childenv.ts'
+import { strictSchema } from './schema.ts'
 import { isLimitMessage, parseResetTime } from './limits.ts'
 import { LimitError, type AgentRequest, type AgentResult, type Provider, type UsageReporter } from './types.ts'
 
@@ -25,7 +27,7 @@ export function claudeArgs(req: AgentRequest): string[] {
   ]
   if (tools.length) args.push('--allowedTools', ...tools)
   if (req.tools === 'edit') args.push('--permission-mode', 'acceptEdits')
-  if (req.schema) args.push('--json-schema', JSON.stringify(req.schema))
+  if (req.schema) args.push('--json-schema', JSON.stringify(strictSchema(req.schema)))
   if (req.resume) args.push('--resume', req.resume)
   if (req.system) args.push('--append-system-prompt', req.system)
   if (!req.persist && !req.resume) args.push('--no-session-persistence')
@@ -64,10 +66,8 @@ export function createClaude(report: UsageReporter): Provider {
     },
 
     run<T>(req: AgentRequest): Promise<AgentResult<T>> {
-      const childEnv: NodeJS.ProcessEnv = { ...process.env }
-      delete childEnv.CLAUDECODE // allow running when the server was itself started from Claude Code
-      if (req.apiKey) childEnv.ANTHROPIC_API_KEY = req.apiKey
-      else delete childEnv.ANTHROPIC_API_KEY // plan runs never fall back to a key by accident
+      // No Factory secrets in the agent's environment; plan runs never fall back to a key by accident.
+      const childEnv = safeEnv({ ANTHROPIC_API_KEY: req.apiKey })
 
       return new Promise((resolve, reject) => {
         const proc = spawn(env.claudeBin, claudeArgs(req), { cwd: req.cwd, env: childEnv, signal: req.signal })
@@ -91,12 +91,15 @@ export function createClaude(report: UsageReporter): Provider {
           }
           if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
             const info = ev.rate_limit_info
-            const windows = Object.values(info.unifiedWindows ?? {}) as { utilization?: number }[]
-            const utils = windows.map((w) => w.utilization).filter((u): u is number => typeof u === 'number')
-            const resetsAt = typeof info.resetsAt === 'number' ? info.resetsAt * 1000 : undefined
+            // The fullest window decides: its usage and its reset time go together.
+            const windows = (Object.values(info.unifiedWindows ?? {}) as { utilization?: number; resetsAt?: number }[])
+              .filter((w) => typeof w.utilization === 'number')
+              .sort((a, b) => b.utilization! - a.utilization!)
+            const top = windows[0]
+            const resetsAt = (top?.resetsAt ?? info.resetsAt) ? (top?.resetsAt ?? info.resetsAt) * 1000 : undefined
             const limited = info.status === 'rejected'
-            if (limited) rejectedUntil = resetsAt
-            if (!req.apiKey) report('claude', { utilization: utils.length ? Math.max(...utils) * 100 : undefined, resetsAt, limited })
+            if (limited) rejectedUntil = typeof info.resetsAt === 'number' ? info.resetsAt * 1000 : resetsAt
+            if (!req.apiKey) report('claude', { utilization: top ? top.utilization! * 100 : undefined, resetsAt, limited })
           } else if (ev.type === 'assistant') {
             for (const c of ev.message?.content ?? []) {
               if (c.type === 'text' && c.text) {
@@ -122,7 +125,9 @@ export function createClaude(report: UsageReporter): Provider {
           if (buf.trim()) handle(buf.trim())
           const text: string = result?.result ?? lastText
           const message = String(text || err || `claude exited ${code}`)
-          if (rejectedUntil !== undefined || (result?.is_error && isLimitMessage(message)) || (!result && isLimitMessage(err))) {
+          // A finished, successful result is kept even if a rate-limit event said "rejected" along the way.
+          const failed = !result || result.is_error
+          if (failed && (rejectedUntil !== undefined || isLimitMessage(message))) {
             return reject(new LimitError(`Plan limit reached: ${message.slice(0, 300)}`, rejectedUntil ?? parseResetTime(message), sessionId || undefined))
           }
           if (!result) return reject(new Error(`claude exited ${code}: ${(err || lastText).slice(0, 500)}`))
@@ -141,6 +146,8 @@ export function createClaude(report: UsageReporter): Provider {
           }
           resolve({ text, data: data as T, sessionId, tokens, costUsd })
         })
+        // A CLI that exits before reading its prompt must not crash the server (EPIPE).
+        proc.stdin.on('error', () => {})
         proc.stdin.end(req.prompt)
       })
     },

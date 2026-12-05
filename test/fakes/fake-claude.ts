@@ -50,7 +50,7 @@ const session = resume ?? randomUUID()
 const callsFile = join(dir, 'calls.jsonl')
 const previous = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
 const nth = previous.filter((c) => c.kind === kind).length + 1
-appendFileSync(callsFile, JSON.stringify({ provider: process.env.FAKE_PROVIDER ?? 'claude', kind, nth, args, cwd: process.cwd(), session, resume, apiKey: !!process.env.ANTHROPIC_API_KEY, prompt: prompt.slice(0, 4000) }) + '\n')
+appendFileSync(callsFile, JSON.stringify({ provider: process.env.FAKE_PROVIDER ?? 'claude', kind, nth, args, cwd: process.cwd(), session, resume, apiKey: !!process.env.ANTHROPIC_API_KEY, secretEnv: Object.keys(process.env).filter((k) => /^(GITHUB_TOKEN|GH_TOKEN|FACTORY_PASSWORD|FACTORY_ANTHROPIC_API_KEY)$/.test(k)), prompt: prompt.slice(0, 4000) }) + '\n')
 
 const script: Step[] = existsSync(join(dir, 'script.json')) ? JSON.parse(readFileSync(join(dir, 'script.json'), 'utf8')) : []
 // Markers in the prompt (from a task title) script one task without touching script.json (used by Playwright):

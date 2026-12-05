@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import BaseButton from './BaseButton.vue'
 import type { Decision, Review } from '@shared/types'
 
-const props = defineProps<{ review: Review; reviewedCount: number; requiredCount: number; canApprove: boolean; error?: string | null }>()
+const props = defineProps<{ review: Review; reviewedCount: number; requiredCount: number; canApprove: boolean; waitingForAi?: boolean; error?: string | null }>()
 const emit = defineEmits<{ decide: [decision: Decision, comment?: string]; retry: [] }>()
 
 const expanded = ref(false)
@@ -24,6 +24,7 @@ const meta = computed(() => {
   return `${head} into ${r.ref.base}, ${r.files.length} file${r.files.length === 1 ? '' : 's'}`
 })
 const progress = computed(() => {
+  if (props.waitingForAi) return 'Checking which files are important…'
   if (props.review.gate === 'off') return 'Review gate is off'
   const what = props.review.gate === 'all' ? 'files' : 'important files'
   return `${props.reviewedCount} of ${props.requiredCount} ${what} reviewed`
@@ -76,7 +77,7 @@ function sendChanges() {
       <BaseButton
         variant="primary"
         :disabled="!canApprove"
-        :title="canApprove ? '' : 'Mark the required files reviewed first'"
+        :title="canApprove ? '' : waitingForAi ? 'Waiting for the AI to flag risky files' : 'Mark the required files reviewed first'"
         @click="emit('decide', 'approved')"
       >Approve</BaseButton>
     </div>
@@ -172,6 +173,11 @@ function sendChanges() {
   &:focus { outline: none; border-color: var(--color-important); box-shadow: inset 0 0 0 1px var(--color-important); }
 }
 .review-header-changes-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+@media (max-width: 760px), (pointer: coarse) {
+  .review-header-home { width: 36px; height: 36px; }
+  .review-header-link { display: inline-flex; align-items: center; min-height: 36px; }
+}
 
 @media (max-width: 900px) {
   .review-header { grid-template-columns: auto minmax(0, 1fr); }

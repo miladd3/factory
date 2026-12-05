@@ -13,6 +13,7 @@ import { emit, notify } from './events.ts'
 import { HttpError } from './repos.ts'
 import { classify } from './config.ts'
 import { schedule } from './queue.ts'
+import { safeEnv } from './childenv.ts'
 import { providers } from './agents/index.ts'
 import { LimitError, type AgentRequest } from './agents/types.ts'
 import { host as defaultHost, type GitHost } from './github.ts'
@@ -89,10 +90,33 @@ function addFeedback(id: number, text: string) {
   list.push(text)
   patchTask(id, { feedback: JSON.stringify(list) })
 }
-function takeFeedback(id: number): string[] {
+function peekFeedback(id: number): string[] {
+  return JSON.parse(taskRow(id).feedback)
+}
+/** Drop feedback a run has used. Kept until the run succeeds, so a failed or switched run doesn't lose it. */
+function dropFeedback(id: number, used: number) {
+  if (!used) return
   const list: string[] = JSON.parse(taskRow(id).feedback)
-  if (list.length) patchTask(id, { feedback: '[]' })
-  return list
+  patchTask(id, { feedback: JSON.stringify(list.slice(used)) })
+}
+const usedFeedback = new Map<number, number>()
+
+/** One human action per task at a time (double clicks, two devices). */
+const busy = new Set<number>()
+async function exclusive<T>(id: number, fn: () => Promise<T>): Promise<T> {
+  if (busy.has(id)) throw new HttpError(409, 'another action on this task is still running')
+  busy.add(id)
+  try {
+    return await fn()
+  } finally {
+    busy.delete(id)
+  }
+}
+
+/** Refuse to start AI work on a factory.yaml with problems (e.g. verify commands silently ignored). */
+async function assertConfigOk(repoPath: string) {
+  const doc = await repos.readConfig(repoPath)
+  if (doc.problems.length) throw new HttpError(400, `fix factory.yaml first (Settings): ${doc.problems.join('; ')}`)
 }
 
 function addApproval(taskId: number, gate: Gate, decision: Decision, comment?: string) {
@@ -167,27 +191,34 @@ export async function create(input: { repoId: number; title: string; body?: stri
 }
 
 export async function start(id: number): Promise<Task> {
-  expect(id, ['backlog'])
+  const r = expect(id, ['backlog'])
+  await assertConfigOk(repos.byId(r.repo_id).path)
   setState(id, 'speccing', { error: null })
   await startRun(id, 'spec')
   return toTask(taskRow(id))
 }
 
-export async function specDecision(id: number, decision: Decision, comment?: string): Promise<Task> {
-  expect(id, ['awaiting_spec_approval'])
-  addApproval(id, 'spec_approval', decision, comment)
-  if (decision === 'approved') {
-    await beginImplement(id)
-  } else {
-    if (!comment?.trim()) throw new HttpError(400, 'say what to change')
-    addFeedback(id, `Spec change requested: ${comment.trim()}`)
-    setState(id, 'speccing')
-    await startRun(id, 'spec')
-  }
-  return toTask(taskRow(id))
+export function specDecision(id: number, decision: Decision, comment?: string): Promise<Task> {
+  return exclusive(id, async () => {
+    expect(id, ['awaiting_spec_approval'])
+    if (decision !== 'approved' && decision !== 'changes_requested') throw new HttpError(400, 'decision must be approved or changes_requested')
+    if (decision === 'changes_requested' && !comment?.trim()) throw new HttpError(400, 'say what to change')
+    addApproval(id, 'spec_approval', decision, comment)
+    if (decision === 'approved') {
+      await beginImplement(id)
+    } else {
+      addFeedback(id, `Spec change requested: ${comment!.trim()}`)
+      setState(id, 'speccing')
+      await startRun(id, 'spec')
+    }
+    return toTask(taskRow(id))
+  })
 }
 
-export async function answer(id: number, text: string): Promise<Task> {
+export function answer(id: number, text: string): Promise<Task> {
+  return exclusive(id, () => answerNow(id, text))
+}
+async function answerNow(id: number, text: string): Promise<Task> {
   expect(id, ['blocked'])
   if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'answer is required')
   const q = taskRow(id).question
@@ -198,8 +229,12 @@ export async function answer(id: number, text: string): Promise<Task> {
 }
 
 /** Failed task: try the failed stage again with a fresh retry budget. */
-export async function retry(id: number): Promise<Task> {
-  expect(id, ['failed'])
+export function retry(id: number): Promise<Task> {
+  return exclusive(id, () => retryNow(id))
+}
+async function retryNow(id: number): Promise<Task> {
+  const t = expect(id, ['failed'])
+  await assertConfigOk(repos.byId(t.repo_id).path)
   const last = db.get<RunRow>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1', id)
   const stage: RunStage = last?.stage ?? 'spec'
   const state: TaskState = stage === 'spec' ? 'speccing' : stage === 'implement' ? 'implementing' : 'verifying'
@@ -208,10 +243,12 @@ export async function retry(id: number): Promise<Task> {
   return toTask(taskRow(id))
 }
 
-export async function merge(id: number, input: { force?: boolean } = {}): Promise<Task> {
+export function merge(id: number, input: { force?: boolean } = {}): Promise<Task> {
+  return exclusive(id, () => mergeNow(id, input))
+}
+async function mergeNow(id: number, input: { force?: boolean }): Promise<Task> {
   const r = expect(id, ['ready_to_merge'])
   const repo = repos.byId(r.repo_id)
-  addApproval(id, 'merge', 'approved')
   if (r.pr_number && repo.github) {
     await gitHost.mergePull(repo.github, r.pr_number)
   } else if (!(await git.isAncestor(repo.path, r.branch!, r.base))) {
@@ -220,8 +257,17 @@ export async function merge(id: number, input: { force?: boolean } = {}): Promis
     const dirty = (await git.status(repo.path)).split('\n').some((l) => l && !l.startsWith('??'))
     if (current !== r.base || dirty) {
       if (!input.force) throw new HttpError(409, `merge it yourself: git -C ${repo.path} checkout ${r.base} && git merge --no-ff ${r.branch} (base must be checked out and clean for Factory to merge)`)
-    } else await git.git(repo.path, ['merge', '--no-ff', '-m', `Merge ${r.branch}: ${r.title}`, r.branch!])
+    } else {
+      try {
+        await git.git(repo.path, ['-c', 'user.name=Factory', '-c', 'user.email=factory@localhost', 'merge', '--no-ff', '-m', `Merge ${r.branch}: ${r.title}`, r.branch!])
+      } catch (e) {
+        // Leave the human's checkout as it was, not half-merged.
+        await git.git(repo.path, ['merge', '--abort']).catch(() => {})
+        throw new HttpError(409, `merge failed (conflicts?), nothing changed: ${(e as Error).message}`)
+      }
+    }
   }
+  addApproval(id, 'merge', 'approved', input.force ? 'merged by hand' : undefined)
   await finish(id)
   return toTask(taskRow(id))
 }
@@ -239,7 +285,10 @@ export async function remove(id: number) {
     aborts.get(run.id)?.abort()
     patchRun(run.id, { status: 'cancelled', finished_at: db.now() })
   }
-  if (r.worktree) await git.removeWorktree(repos.byId(r.repo_id).path, r.worktree)
+  const repoPath = repos.byId(r.repo_id).path
+  if (r.worktree) await git.removeWorktree(repoPath, r.worktree)
+  // The task's branch goes too, unless its work was merged (then it's history worth keeping).
+  if (r.branch && r.state !== 'done') await git.deleteBranch(repoPath, r.branch)
   db.tx(() => {
     db.run('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE task_id = ?)', id)
     db.run('DELETE FROM runs WHERE task_id = ?', id)
@@ -254,8 +303,10 @@ export async function remove(id: number) {
 // ---------------------------------------------------------------- code review gate (from review.ts)
 
 review.setTaskContext((taskId) => specText(taskId))
-review.setDecisionHandler(async (taskId, decision, comment) => {
+review.setDecisionHandler((taskId, reviewKey, decision, comment) => exclusive(taskId, async () => {
   const r = expect(taskId, ['awaiting_review'])
+  // An old tab can show a review of an earlier version: only the current review counts for the gate.
+  if (r.review_key !== reviewKey) throw new HttpError(409, 'this review is out of date: the agent changed the code since. Open the current review from the task.')
   if (decision === 'approved') return openPullRequest(taskId)
   const notes = r.review_key
     ? db.all<{ file: string; symbol: string; messages: string }>('SELECT file, symbol, messages FROM ask_threads WHERE review_key = ?', r.review_key)
@@ -264,7 +315,7 @@ review.setDecisionHandler(async (taskId, decision, comment) => {
   addFeedback(taskId, `Code review: changes requested.${comment?.trim() ? `\n${comment.trim()}` : ''}${notes.length ? `\nReviewer questions while reviewing:\n${notes.join('\n')}` : ''}`)
   setState(taskId, 'implementing')
   await startRun(taskId, 'implement')
-})
+}))
 
 async function openPullRequest(id: number) {
   const r = taskRow(id)
@@ -297,6 +348,9 @@ export async function pollMerged() {
       if (pr.merged) {
         addApproval(r.id, 'merge', 'approved', 'merged on GitHub')
         await finish(r.id)
+      } else if (pr.state === 'closed') {
+        setState(r.id, 'failed', { error: `PR #${r.pr_number} was closed on GitHub without merging. Retry runs the checks again and opens a new PR after review.` })
+        notify('PR closed', `#${r.id} ${r.title}: PR #${r.pr_number} closed without merging`, r.id)
       }
     } catch (e) {
       console.warn(`[pipeline] could not check PR #${r.pr_number}:`, (e as Error).message)
@@ -346,7 +400,14 @@ function enqueue(runId: number, opts: { apiKey?: boolean } = {}) {
       reserve: cfg.limits.reserve_for_review, onApiKey: opts.apiKey,
       start: () => execute(runId, cfg, opts),
     })
-  }).catch((e) => console.error(`[run ${runId}]`, e))
+  }).catch((e) => {
+    // Could not even queue it (repo gone, config unreadable): fail visibly instead of staying queued forever.
+    console.error(`[run ${runId}]`, e)
+    if (runRow(runId)?.status === 'queued') {
+      patchRun(runId, { status: 'failed', error: (e as Error).message, finished_at: db.now() })
+      setState(t.id, 'failed', { error: `could not start ${r.stage}: ${(e as Error).message}` })
+    }
+  })
 }
 
 async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boolean }) {
@@ -376,6 +437,8 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
     if (opts.apiKey) usage.addApiSpend(result.costUsd)
     else usage.succeeded(r.agent)
     patchRun(runId, { status: 'done', tokens: r.tokens + result.tokens, cost_usd: r.cost_usd + result.costUsd, session_id: result.sessionId, finished_at: db.now() })
+    dropFeedback(t.id, usedFeedback.get(runId) ?? 0)
+    usedFeedback.delete(runId)
     r = runRow(runId)
     if (r.stage === 'spec') await afterSpec(t.id, result.data, cfg)
     else await afterImplement(t.id, runId, result.data, result.text)
@@ -391,7 +454,8 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
 const CONTINUE = 'You were paused by a usage limit and are now resumed. Continue where you stopped; do not redo finished work. When done, give the final answer in the required format.'
 
 async function buildRequest(r: RunRow, t: TaskRow, repoPath: string, cfg: FactoryConfig): Promise<AgentRequest> {
-  const feedback = takeFeedback(t.id)
+  const feedback = peekFeedback(t.id)
+  usedFeedback.set(r.id, feedback.length)
   for (const f of feedback) log(r.id, 'status', `Feedback for this run: ${f}`)
   const fb = feedback.length ? `\n\nFeedback to address:\n${feedback.map((f) => `- ${f.replace(/\n/g, '\n  ')}`).join('\n')}` : ''
   if (r.stage === 'spec') {
@@ -499,18 +563,41 @@ async function afterImplement(id: number, runId: number, data: any, text: string
   await startRun(id, 'verify')
 }
 
+/**
+ * Run one verify command. It runs agent-written code, so it gets no Factory secrets, and it runs in its own
+ * process group: a timeout or a cancel kills everything it started (test runners, servers), not just `sh`.
+ */
 function sh(cmd: string, cwd: string, signal: AbortSignal): Promise<VerifyResult> {
   return new Promise((resolve) => {
-    const p = spawn('sh', ['-c', cmd], { cwd, signal, env: { ...process.env, CI: '1' } })
+    const p = spawn('sh', ['-c', cmd], { cwd, detached: true, env: safeEnv({ CI: '1' }) })
     let out = ''
+    let timedOut = false
     const add = (c: Buffer) => (out = (out + c).slice(-20_000))
     p.stdout.on('data', add)
     p.stderr.on('data', add)
-    const timer = setTimeout(() => p.kill('SIGKILL'), env.verifyTimeoutMs)
+    const killGroup = () => {
+      try {
+        process.kill(-p.pid!, 'SIGKILL')
+      } catch { /* already gone */ }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      killGroup()
+    }, env.verifyTimeoutMs)
+    signal.addEventListener('abort', killGroup, { once: true })
     p.on('error', (e) => { out += `\n${e.message}` })
+    p.on('exit', () => {
+      // Grandchildren may still hold the pipes open; the group is done once sh exits or was killed.
+      setTimeout(() => {
+        p.stdout.destroy()
+        p.stderr.destroy()
+      }, 2000).unref()
+    })
     p.on('close', (code) => {
       clearTimeout(timer)
-      resolve({ command: cmd, ok: code === 0, exitCode: code ?? -1, output: out.slice(-6000) })
+      signal.removeEventListener('abort', killGroup)
+      if (timedOut) out += `\n(timed out after ${Math.round(env.verifyTimeoutMs / 1000)} s)`
+      resolve({ command: cmd, ok: code === 0 && !timedOut, exitCode: code ?? -1, output: out.slice(-6000) })
     })
   })
 }
@@ -573,8 +660,14 @@ ${diff.slice(0, 120_000)}`,
   const rv = await review.openReview({ repo: repo.path, base: t.base, head: t.branch!, taskId: t.id })
   setState(t.id, 'awaiting_review', { review_key: rv.key, attempts: 0 })
   if (cfg.gates.code_review === 'off') {
-    addApproval(t.id, 'code_review', 'approved', 'gate off')
-    await openPullRequest(t.id)
+    try {
+      await openPullRequest(t.id)
+      addApproval(t.id, 'code_review', 'approved', 'gate off')
+    } catch (e) {
+      // The checks passed: don't redo them. The human can open the review and approve to try the PR again.
+      patchTask(t.id, { error: `Opening the PR failed: ${(e as Error).message}` })
+      notify('PR failed', `#${t.id} ${t.title}: ${(e as Error).message}`, t.id)
+    }
   } else notify('Ready for review', `#${t.id} ${t.title}`, t.id)
 }
 
@@ -636,6 +729,11 @@ async function onError(runId: number, e: Error, cfg: FactoryConfig) {
   const t = taskRow(r.task_id)
   log(runId, 'error', e.message)
   const attempt = r.attempt + 1
+  // The CLI no longer knows the session (deleted, other machine): retry with a fresh one.
+  if (r.session_id && /no rollout found|no conversation found|session.*not found|could not find session/i.test(e.message)) {
+    db.run('UPDATE runs SET session_id = NULL WHERE id = ?', runId)
+    log(runId, 'status', 'The agent session is gone; the retry starts a new one')
+  }
   if (attempt <= cfg.limits.max_retries) {
     // Real error: back off, then retry the same run (and session). No retry storms.
     const wait = env.retryBaseMs * 2 ** (attempt - 1)
@@ -657,5 +755,10 @@ export function recover() {
       patchRun(r.id, { status: 'queued' })
       enqueue(r.id)
     }
+  }
+  // A crash between two stages leaves an AI stage with no run: make it visible and retryable.
+  for (const t of db.all<TaskRow>("SELECT * FROM tasks WHERE state IN ('speccing', 'implementing', 'verifying')")) {
+    const active = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE task_id = ? AND status IN ('queued', 'running', 'waiting_limit')", t.id)
+    if (!active?.n) setState(t.id, 'failed', { error: 'Factory stopped between two stages. Retry continues from here.' })
   }
 }

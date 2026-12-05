@@ -19,7 +19,8 @@ useServerEvents((e) => {
   if (e.type !== 'notify') return
   const t = { id: next++, title: e.title, body: e.body, taskId: e.taskId }
   toasts.value = [...toasts.value.slice(-2), t]
-  setTimeout(() => dismiss(t.id), 8000)
+  // Phones show one toast at a time, so each clears sooner.
+  setTimeout(() => dismiss(t.id), window.matchMedia('(max-width: 760px)').matches ? 5000 : 8000)
   showNotification(e.title, e.body, e.taskId ? () => router.push(`/tasks/${e.taskId}`) : undefined)
 })
 

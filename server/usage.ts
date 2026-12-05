@@ -48,10 +48,18 @@ export function report(p: ProviderName, s: UsageSample, tokens?: number) {
   changed()
 }
 
-/** Block a provider until a time. Without a known time, wait with growing gaps (15 min, 30 min, 1 h…). */
+/**
+ * Block a provider until a time. Without a known time, wait with growing gaps (15 min, 30 min, 1 h…).
+ * The gap grows once per limit episode (not once per run that hit it). A given reset time that turns out
+ * to be too early also gets the growing gap, so a wrong time can't cause a resume storm.
+ */
 export function pause(p: ProviderName, until?: number): number {
   const r = row(p)
-  const at = until && until > Date.now() ? until : Date.now() + backoff(r.backoff_step++, env.limitBackoffMs)
+  const alreadyPaused = !!r.paused_until && r.paused_until > Date.now()
+  const step = alreadyPaused ? Math.max(0, r.backoff_step - 1) : r.backoff_step
+  if (!alreadyPaused) r.backoff_step++
+  const gap = Date.now() + backoff(step, env.limitBackoffMs)
+  const at = until && until > Date.now() ? (step > 0 ? Math.max(until, gap) : until) : gap
   r.paused_until = Math.max(r.paused_until && r.paused_until > Date.now() ? r.paused_until : 0, at)
   save(r)
   changed()

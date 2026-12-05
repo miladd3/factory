@@ -14,6 +14,25 @@ if (args[0] === '--version') {
 }
 if (args[0] !== 'app-server') process.exit(2)
 
+/** Why a schema is not strict (every property required, additionalProperties false), or null. */
+function notStrict(s: any, path = '$'): string | null {
+  if (!s || typeof s !== 'object') return null
+  if (Array.isArray(s)) {
+    for (const [i, x] of s.entries()) { const w = notStrict(x, `${path}[${i}]`); if (w) return w }
+    return null
+  }
+  if (s.type === 'object' && s.properties) {
+    if (s.additionalProperties !== false) return `${path}: additionalProperties must be false`
+    const missing = Object.keys(s.properties).filter((k) => !(s.required ?? []).includes(k))
+    if (missing.length) return `${path}: ${missing.join(', ')} must be required`
+  }
+  for (const [k, v] of Object.entries(s)) {
+    if (k === 'properties') { for (const [pk, pv] of Object.entries(v as object)) { const w = notStrict(pv, `${path}.${pk}`); if (w) return w } }
+    else if (typeof v === 'object') { const w = notStrict(v, `${path}.${k}`); if (w) return w }
+  }
+  return null
+}
+
 const send = (m: unknown) => process.stdout.write(JSON.stringify(m) + '\n')
 const resumed = new Set<string>()
 let limited = false
@@ -41,6 +60,9 @@ rl.on('line', (line) => {
   if (method === 'turn/start') {
     const turnId = randomUUID()
     const threadId = params.threadId
+    // Like the real API: structured output needs a strict schema.
+    const loose = params.outputSchema && notStrict(params.outputSchema)
+    if (loose) return send({ id, error: { code: -32600, message: `invalid outputSchema: ${loose}` } })
     send({ id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } })
     // An approval request despite approvalPolicy=never: the client must answer it.
     send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'x', command: 'rm -rf /' } })

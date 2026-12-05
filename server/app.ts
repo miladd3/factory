@@ -1,8 +1,8 @@
 // HTTP API, Server-Sent Events and the built UI. node:http only.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { readFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { extname, join, resolve, sep } from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
 import * as review from './review.ts'
 import * as repos from './repos.ts'
@@ -13,6 +13,7 @@ import { providers } from './agents/index.ts'
 import { subscribe } from './events.ts'
 import { env } from './env.ts'
 import { HttpError } from './repos.ts'
+import { LimitError } from './agents/types.ts'
 import type { ProviderName, UsageReport } from '../shared/types.ts'
 
 const DIST = resolve(import.meta.dirname, '../web/dist')
@@ -105,8 +106,15 @@ const MIME: Record<string, string> = {
 }
 
 async function serveStatic(path: string, res: ServerResponse) {
-  let file = join(DIST, decodeURIComponent(path))
-  if (!file.startsWith(DIST) || !existsSync(file) || path === '/') file = join(DIST, 'index.html')
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(path)
+  } catch {
+    return send(res, 400, { error: 'bad path' })
+  }
+  let file = join(DIST, decoded)
+  const isFile = (f: string) => existsSync(f) && statSync(f).isFile()
+  if (!file.startsWith(DIST + sep) || !isFile(file)) file = join(DIST, 'index.html')
   if (!existsSync(file)) {
     res.writeHead(404).end('UI not built. Run `npm run build`, or use `npm run dev`.')
     return
@@ -136,27 +144,64 @@ function authorized(req: IncomingMessage): boolean {
   return given.length === want.length && timingSafeEqual(given, want)
 }
 
+const HOST_OK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|\d+\.\d+\.\d+\.\d+|\[[0-9a-f:]+\]|[\w-]+(\.[\w-]+)*\.ts\.net)$/i
+
+/**
+ * Cross-site protection. Writes must be JSON (a cross-site form or text/plain POST can't send that without a
+ * CORS preflight, which we never answer), and a browser Origin must match the Host. Without a password, only
+ * host names that DNS rebinding can't spoof are accepted: IP addresses, localhost, Tailscale names and
+ * FACTORY_ALLOWED_HOSTS.
+ */
+function crossSiteProblem(req: IncomingMessage): string | null {
+  const host = (req.headers.host ?? '').replace(/:\d+$/, '')
+  if (!env.password && !HOST_OK.test(host) && !env.allowedHosts.includes(host.toLowerCase())) return `host ${host} not allowed (set FACTORY_PASSWORD or FACTORY_ALLOWED_HOSTS)`
+  const origin = req.headers.origin
+  if (origin && origin !== 'null') {
+    try {
+      if (new URL(origin).host !== req.headers.host) return 'cross-site request refused'
+    } catch {
+      return 'bad origin'
+    }
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'DELETE') {
+    const type = req.headers['content-type'] ?? ''
+    const length = Number(req.headers['content-length'] ?? 0)
+    if ((length > 0 || req.headers['transfer-encoding']) && !type.startsWith('application/json')) return 'send JSON'
+  }
+  return null
+}
+
 export function createApp(): Server {
-  return createServer(async (req, res) => {
-    if (!authorized(req)) {
-      res.writeHead(401, { 'www-authenticate': 'Basic realm="factory"' }).end()
-      return
-    }
-    const url = new URL(req.url ?? '/', 'http://x')
-    if (url.pathname === '/api/events') return events(req, res)
-    if (!url.pathname.startsWith('/api/')) return serveStatic(url.pathname, res)
-    for (const [method, re, h] of routes) {
-      const m = req.method === method && url.pathname.match(re)
-      if (!m) continue
-      try {
-        return send(res, 200, await h(m.groups ?? {}, url.searchParams, await readBody(req)))
-      } catch (e) {
-        const err = e as Error & { status?: number }
-        const status = err instanceof HttpError || typeof err.status === 'number' ? err.status ?? 500 : 500
-        if (status >= 500) console.error(`[api] ${req.method} ${url.pathname}:`, err.message)
-        return send(res, status, { error: err.message })
-      }
-    }
-    send(res, 404, { error: 'not found' })
+  return createServer((req, res) => {
+    handle(req, res).catch((e) => {
+      console.error(`[http] ${req.method} ${req.url}:`, (e as Error).message)
+      if (!res.headersSent) send(res, 500, { error: 'internal error' })
+      else res.end()
+    })
   })
+}
+
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  const problem = crossSiteProblem(req)
+  if (problem) return send(res, 403, { error: problem })
+  if (!authorized(req)) {
+    res.writeHead(401, { 'www-authenticate': 'Basic realm="factory"' }).end()
+    return
+  }
+  const url = new URL(req.url ?? '/', 'http://x')
+  if (url.pathname === '/api/events') return events(req, res)
+  if (!url.pathname.startsWith('/api/')) return serveStatic(url.pathname, res)
+  for (const [method, re, h] of routes) {
+    const m = req.method === method && url.pathname.match(re)
+    if (!m) continue
+    try {
+      return send(res, 200, await h(m.groups ?? {}, url.searchParams, await readBody(req)))
+    } catch (e) {
+      const err = e as Error & { status?: number }
+      const status = err instanceof LimitError ? 429 : err instanceof HttpError || typeof err.status === 'number' ? err.status ?? 500 : 500
+      if (status >= 500) console.error(`[api] ${req.method} ${url.pathname}:`, err.message)
+      return send(res, status, { error: err.message })
+    }
+  }
+  send(res, 404, { error: 'not found' })
 }

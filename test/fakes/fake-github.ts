@@ -82,7 +82,7 @@ export function startFakeGitHub(opts: { repos: Record<string, string>; token: st
         return reply(201, json(addPull(slug, b), slug))
       }
       if (req.method === 'PUT' && pr && m[3]) {
-        if (pr.merged) return reply(405, { message: 'Pull Request is not mergeable' })
+        if (pr.merged || pr.state === 'closed') return reply(405, { message: 'Pull Request is not mergeable' })
         merge(slug, pr)
         return reply(200, { merged: true })
       }
@@ -92,10 +92,16 @@ export function startFakeGitHub(opts: { repos: Record<string, string>; token: st
     reply(404, { message: 'Not Found' })
   })
 
-  return new Promise<{ url: string; pulls: Map<string, FakePull[]>; requests: typeof requests; addPull: typeof addPull; close: () => Promise<void> }>((resolve) => {
+  /** Simulate someone closing the PR on GitHub without merging. */
+  function closePull(slug: string, n: number) {
+    const p = pulls.get(slug)?.find((x) => x.number === n)
+    if (p) p.state = 'closed'
+  }
+
+  return new Promise<{ url: string; pulls: Map<string, FakePull[]>; requests: typeof requests; addPull: typeof addPull; closePull: typeof closePull; close: () => Promise<void> }>((resolve) => {
     server.listen(opts.port ?? 0, '127.0.0.1', () => {
       const port = (server.address() as { port: number }).port
-      resolve({ url: `http://127.0.0.1:${port}`, pulls, requests, addPull, close: () => new Promise((r) => server.close(() => r())) })
+      resolve({ url: `http://127.0.0.1:${port}`, pulls, requests, addPull, closePull, close: () => new Promise((r) => server.close(() => r())) })
     })
   })
 }

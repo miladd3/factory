@@ -16,7 +16,6 @@ const rows = computed(() => props.usage.providers.filter((p) => p.available || p
       :key="p.provider"
       class="usage-meter-row"
       :class="{ 'usage-meter-row--paused': p.pausedUntil }"
-      :title="p.utilizationSource === 'estimate' ? 'Estimated from tokens used in this window' : 'Reported by the CLI'"
     >
       <span class="usage-meter-name">{{ p.provider }}</span>
       <span v-if="p.pausedUntil" class="usage-meter-paused">paused until {{ clock(p.pausedUntil) }}</span>
@@ -26,6 +25,7 @@ const rows = computed(() => props.usage.providers.filter((p) => p.available || p
           <span class="usage-meter-reserve" />
         </span>
         <span class="usage-meter-value">{{ p.utilization === undefined ? '–' : `${Math.round(p.utilization)}%` }}</span>
+        <span v-if="p.utilization !== undefined && p.utilizationSource === 'estimate'" class="usage-meter-estimate">est.</span>
       </template>
       <span v-if="p.runningBackground + p.runningInteractive > 0" class="usage-meter-running">{{ p.runningBackground + p.runningInteractive }} running</span>
     </div>
@@ -47,6 +47,7 @@ const rows = computed(() => props.usage.providers.filter((p) => p.available || p
 /* The tick where background runs stop: the rest is kept for hover, Ask and flow. */
 .usage-meter-reserve { position: absolute; top: -3px; bottom: -3px; left: var(--reserve); width: 2px; background: var(--color-warn); }
 .usage-meter-value { font-variant-numeric: tabular-nums; min-width: 3ch; }
+.usage-meter-estimate { color: var(--color-text-muted); }
 .usage-meter-paused { color: var(--color-warn); font-weight: 700; }
 .usage-meter-running { color: var(--color-text-muted); }
 </style>

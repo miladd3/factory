@@ -16,7 +16,7 @@ const boringOpen = ref(false)
 <template>
   <nav class="file-list">
     <section class="file-list-section">
-      <h3 class="file-list-heading file-list-heading--important">Important <span>{{ important.length }}</span></h3>
+      <h3 class="file-list-heading file-list-heading--important">Important <span class="file-list-count">{{ important.length }}</span></h3>
       <p v-if="important.length === 0" class="file-list-empty">Nothing important in this change.</p>
       <FileListItem
         v-for="f in important"
@@ -28,10 +28,12 @@ const boringOpen = ref(false)
     </section>
 
     <section class="file-list-section">
-      <button class="file-list-toggle" type="button" @click="boringOpen = !boringOpen">
-        <h3 class="file-list-heading">Boring <span>{{ boring.length }}</span></h3>
-        <span class="file-list-chevron">{{ boringOpen ? '▾' : '▸' }}</span>
-      </button>
+      <h3 class="file-list-heading file-list-heading--toggle">
+        <button class="file-list-toggle" type="button" :aria-expanded="boringOpen" @click="boringOpen = !boringOpen">
+          <span>Boring <span class="file-list-count">{{ boring.length }}</span></span>
+          <span class="file-list-chevron" aria-hidden="true">{{ boringOpen ? '▾' : '▸' }}</span>
+        </button>
+      </h3>
       <p v-if="boringSummary" class="file-list-summary">{{ boringSummary }}</p>
       <template v-if="boringOpen">
         <FileListItem
@@ -57,17 +59,25 @@ const boringOpen = ref(false)
   font-weight: 700;
   color: var(--color-text);
 
-  & span { font-weight: 400; margin-left: 4px; color: var(--color-text-muted); }
 }
+.file-list-count { font-weight: 400; margin-left: 4px; color: var(--color-text-muted); }
 .file-list-heading--important { color: var(--color-important); }
+.file-list-heading--toggle { padding: 0; }
 .file-list-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 var(--space-3) 0 0;
+  width: 100%;
+  padding: 0 var(--space-3);
   border: none;
   background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .file-list-toggle { min-height: 36px; }
 }
 .file-list-chevron { color: var(--color-text-muted); font-size: var(--text-xs); }
 .file-list-summary, .file-list-empty {

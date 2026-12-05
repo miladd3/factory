@@ -1,6 +1,7 @@
 // Reading reset times out of plan-limit messages (SPEC §8.2 step 1).
 
-const LIMIT_RE = /usage limit|limit reached|hit your limit|rate limit|quota|too many requests|429/i
+// Plan-limit wording only. A bare "429" or "quota" also shows up in unrelated errors (file names, line numbers).
+const LIMIT_RE = /usage limit|limit reached|hit your (usage )?limit|rate limit reached|out of (extra )?usage/i
 
 export function isLimitMessage(text: string): boolean {
   return LIMIT_RE.test(text)
