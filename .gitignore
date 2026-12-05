@@ -1,0 +1,10 @@
+node_modules/
+web/dist/
+web/.vite/
+data/
+test-results/
+playwright-report/
+prototype/.demo/
+prototype/.factory/
+prototype/web/dist/
+*.log

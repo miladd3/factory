@@ -1,0 +1,521 @@
+# Factory — Spec
+
+> Working name. A self-hosted software factory. AI writes the boring code. Humans see and review the important code, and actually understand it.
+
+**Status:** draft v0.2 (single-user) · **Date:** 2026-12-01
+
+---
+
+## 1. Problem
+
+AI agents can now turn a task into a pull request. The weak part is the human side:
+
+- Review UIs show a raw diff. You read every line or you trust blindly.
+- You can't quickly ask "what does this function do?" or "what runs when a user clicks Pay?"
+- Important changes (auth, billing, data) and boring changes (DTOs, tests, renames) look the same.
+- Hosted factories need API keys or their own billing. You can't use the Claude or ChatGPT subscription you already pay for, and you can't run them at home.
+
+## 2. Goal
+
+Go from **idea / task / bug → merged code**. A human steps in only where it matters:
+
+1. Approve **what** will be built (the spec).
+2. Review the **important** parts of the code, with tools that make it fast to understand.
+3. Merge.
+
+Everything else is done by AI.
+
+### Non-goals (for now)
+
+- No hosted SaaS. Self-hosted only.
+- No custom agent loop. We drive the official CLIs.
+- No multiple users. One person, one instance, their own subscription (see §3, §8.3).
+- No enterprise features (SSO, audit export, compliance).
+- No real runtime tracing. Runtime flow is explained by AI and checked against the code (see §6.4).
+
+## 3. Users
+
+**One developer** running their own instance on a home server, small VPS or laptop.
+
+- The person who uses the UI is the person whose Claude / ChatGPT plan the agents run on. Nobody else.
+- No accounts, no roles. One password (or none, behind Tailscale) protects the UI.
+- Approvals record **when** and **which gate**, not who.
+
+> **Why single-user:** sharing one Claude plan across a team risks the account being blocked (see §8.3). Teams come later, and only with each person signed in to their own plan or an API key (M4).
+
+---
+
+## 4. How it works (big picture)
+
+```mermaid
+flowchart LR
+    subgraph Browser["Browser (laptop / phone via Tailscale)"]
+        UI[Web UI<br/>board · spec · review]
+    end
+
+    subgraph Server["Home server — one Docker container"]
+        API[Server<br/>Node/Bun + TS]
+        DB[(SQLite)]
+        Q[Task queue<br/>+ usage limiter]
+        CODE[Code intel<br/>tree-sitter + LSP]
+        WT[Git worktrees<br/>one per task]
+        CC[claude CLI<br/>official binary]
+        CX[codex CLI<br/>app-server]
+    end
+
+    GH[(GitHub)]
+
+    UI <--> API
+    API <--> DB
+    API --> Q
+    Q --> CC
+    Q --> CX
+    CC --> WT
+    CX --> WT
+    CODE --> WT
+    API --> CODE
+    API <--> GH
+```
+
+**In words:**
+
+- The **server** holds the board and state (SQLite).
+- The **queue** starts agent runs, puts interactive requests first, and pauses and resumes runs when the plan limit is hit (§8.2).
+- **Agents** are the official `claude` and `codex` programs, logged in once on the server. Each task gets its own **git worktree**, so tasks don't collide.
+- **Code intel** parses the code (tree-sitter, language servers). It powers hover, "go to", call graphs and citation checks.
+- **GitHub** is where branches and PRs go when work is approved.
+
+---
+
+## 5. The pipeline
+
+### 5.1 Stages
+
+```mermaid
+flowchart TD
+    A[📝 Task / idea / bug] --> B[🤖 Spec<br/>goal · acceptance criteria · touch map]
+    B --> G1{👤 Approve spec?}
+    G1 -- change it --> B
+    G1 -- yes --> C[🤖 Implement<br/>in worktree]
+    C --> D[🤖 Verify<br/>tests · lint · AI review]
+    D -- fails --> C
+    D -- passes --> G2{👤 Review<br/>important parts only}
+    G2 -- request changes --> C
+    G2 -- approve --> E[🔀 Open / update GitHub PR]
+    E --> G3{👤 Merge}
+    G3 --> F[✅ Done]
+```
+
+🤖 = AI does it. 👤 = human gate. Gates can be turned on or off per rule in `factory.yaml`.
+
+### 5.2 Task states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Backlog
+    Backlog --> Speccing
+    Speccing --> AwaitingSpecApproval
+    AwaitingSpecApproval --> Speccing: changes requested
+    AwaitingSpecApproval --> Implementing: approved
+    Implementing --> Verifying
+    Verifying --> Implementing: checks failed
+    Verifying --> AwaitingReview
+    AwaitingReview --> Implementing: changes requested
+    AwaitingReview --> ReadyToMerge: approved
+    ReadyToMerge --> Done: merged
+    Implementing --> Blocked: agent asks a question
+    Blocked --> Implementing: human answers
+```
+
+Any AI stage (Speccing, Implementing, Verifying) can also be **Waiting for limit**. It goes back to the same stage when the plan resets (§8.2).
+
+### 5.3 What the spec contains
+
+The spec is short. It exists so a human can catch a wrong direction **before** code is written.
+
+- **Goal**: one or two sentences.
+- **Acceptance criteria**: a checklist.
+- **Touch map**: the files and modules the agent expects to change, each tagged **important** or **boring** by the rules (§7).
+
+Example touch map:
+
+| Path                         | Why                     | Class        |
+| ---------------------------- | ----------------------- | ------------ |
+| `src/billing/charge.ts`      | add retry on 502        | 🔴 important |
+| `src/billing/charge.test.ts` | tests for retry         | ⚪ boring    |
+| `src/types/payment.ts`       | add `retryCount` field  | ⚪ boring    |
+
+---
+
+## 6. The review UI (the main feature)
+
+This is what makes the product different. Research found no product that offers hover explanations of AI changes, or runtime flow tied to a PR (see §12).
+
+### 6.1 Layout
+
+```
+┌───────────────────────────────────────────────────────────────────────┐
+│ Task #42  Retry failed charges          Spec ✓   Verify ✓   Review ◐   │
+├──────────────────┬────────────────────────────────────────────────────┤
+│ IMPORTANT (2)    │  src/billing/charge.ts                              │
+│ ● charge.ts      │                                                     │
+│ ● webhook.ts     │  export async function chargeCard(...) {            │
+│                  │        ┌────────────────┐                           │
+│ BORING (5)  ▸    │        │ "pays"         │  ← hover: one-word label  │
+│  + 3 DTOs        │        │ Ask about this │                           │
+│  + 2 test files  │        └────────────────┘                           │
+│                  │    ...                                              │
+│ RUNTIME FLOW     │                                                     │
+│ "When checkout   │  ┌─ Ask: chargeCard ──────────────────────────┐     │
+│  is submitted…"  │  │ Q: why 3 retries and not 5?                │     │
+│  1 checkout.ts ✓ │  │ A: spec says max 3 (acceptance #2) …       │     │
+│  2 charge.ts   ✓ │  └────────────────────────────────────────────┘     │
+│  3 stripe.ts   ⚠ │                                                     │
+└──────────────────┴────────────────────────────────────────────────────┘
+```
+
+### 6.2 Important vs boring
+
+- **Important** files are shown in full and **must** be reviewed before approval.
+- **Boring** files are collapsed into one-line summaries ("added 3 DTOs, updated 2 tests"). You can expand them, but you don't have to read them to approve.
+
+### 6.3 Hover labels and Ask
+
+**Hover** over any symbol to see:
+
+- a **one-word label** (e.g. `pays`, `validates`, `retries`)
+- one plain sentence on what it does
+- whether this change added, changed or only used it
+
+**Ask** by clicking a symbol. A small chat opens, pinned to that symbol.
+
+- Context sent to the agent: the symbol's code, its callers and callees, and the task spec.
+- Answers are **saved as review notes**, so you can find past Q&A later instead of asking again.
+
+Where labels come from:
+
+```mermaid
+flowchart LR
+    W[🤖 Writing agent] -- "labels for symbols it touched<br/>(it already knows why — cheap)" --> L[(Label cache)]
+    H[👤 Hover on unlabeled symbol] --> O[🤖 On-demand label]
+    O --> L
+    L --> UI[Hover popup]
+```
+
+> **MVP note:** in the MVP the code isn't written by our agent, so a **separate pass** over the diff makes the labels. Once the pipeline exists, the writing agent does it.
+
+### 6.4 Runtime flow
+
+Answers questions like "what happens when a user submits checkout?" as a short numbered path through the code.
+
+Rules:
+
+1. Every step **must cite** `file` + `symbol`.
+2. The server **checks every citation** with code intel. A step is ✓ if the symbol exists and is reachable from the previous step, and ⚠ if not.
+3. Verified steps are clickable and jump to the code.
+4. Plain words, one line per step. No filler.
+
+```mermaid
+sequenceDiagram
+    participant U as 👤 Reviewer
+    participant S as Server
+    participant A as 🤖 Agent
+    participant C as Code intel
+
+    U->>S: "What runs on checkout submit?"
+    S->>A: question + spec + relevant code
+    A-->>S: steps [{text, file, symbol}]
+    loop each step
+        S->>C: does symbol exist? is it called by previous step?
+        C-->>S: ✓ / ⚠
+    end
+    S-->>U: numbered flow, ✓ clickable, ⚠ flagged
+```
+
+---
+
+## 7. Configuration: `factory.yaml`
+
+This file lives in the repo and is reviewed like code. The UI reads and edits the same file.
+
+```yaml
+version: 1
+
+agents:
+  default: claude          # claude | codex
+  spec: claude
+  implement: claude
+  review: codex            # a second opinion from a different model
+
+limits:
+  max_parallel_runs: 2
+  reserve_for_review: 85%  # background runs stop here; the rest is for hover/ask/flow
+  on_limit: wait           # wait | switch_agent | api_key
+  api_key_monthly_cap: 20  # USD, only used when on_limit: api_key
+  max_retries: 3           # for real errors; limit pauses don't count
+
+importance:                # first matching rule wins
+  - path: "src/auth/**"
+    class: important
+  - path: "src/billing/**"
+    class: important
+  - path: "**/migrations/**"
+    class: important
+  - path: "**/*.test.*"
+    class: boring
+  - path: "**/generated/**"
+    class: boring
+  - default: boring
+  ai_flags: true           # AI may raise a boring file to important (e.g. public API change)
+
+gates:
+  spec_approval: true
+  code_review: important_only   # all | important_only | off
+  merge: human
+
+verify:
+  commands:
+    - pnpm test
+    - pnpm lint
+
+git:
+  host: github
+  branch_prefix: factory/
+```
+
+**How a file gets classified:**
+
+```mermaid
+flowchart LR
+    F[Changed file] --> R{Matches a rule?}
+    R -- yes --> C1[Rule's class]
+    R -- no --> C2[default]
+    C1 --> AI{AI flags it risky?}
+    C2 --> AI
+    AI -- yes --> I[🔴 important]
+    AI -- no --> K[keep class]
+    I --> H{👤 Override?}
+    K --> H
+    H --> Final[Final class]
+```
+
+---
+
+## 8. Agents and subscriptions
+
+### 8.1 How we call the models
+
+We **don't** call model APIs ourselves and we **don't** read or store login tokens. We run the official programs:
+
+| Provider  | How                                                         | Login                         |
+| --------- | ----------------------------------------------------------- | ----------------------------- |
+| Anthropic | `@anthropic-ai/claude-agent-sdk` → local `claude` binary    | `claude auth login` on server |
+| OpenAI    | `codex app-server` (JSON-RPC)                               | `codex login` (device code)   |
+| Optional  | API key backend                                             | key in server settings        |
+
+This is the same approach T3 Code uses.
+
+### 8.2 Hitting the plan limit
+
+The point is automation, so the plan's usage limit **will** get hit. That is a normal state, not an error. No work is lost and nothing needs a human to restart it.
+
+**When a run hits the limit:**
+
+1. The runner sees the limit message from the CLI and reads the reset time from it. If no time is given, it waits with growing gaps (15 min, 30 min, 1 h…).
+2. The run goes to **Waiting for limit**. Its worktree and agent session are kept.
+3. The queue stops starting new runs on that provider.
+4. At the reset time the run **resumes the same session** (`claude --resume <id>` / the same codex thread), so it continues where it stopped.
+5. The UI shows "paused until 14:30", and a notification is sent on pause and on resume.
+
+```mermaid
+stateDiagram-v2
+    Running --> WaitingForLimit: limit message
+    WaitingForLimit --> Running: reset time reached → resume session
+    Running --> Done
+    Running --> Failed: real error, after N retries
+```
+
+**Keeping the review UI usable:** hover labels, Ask and runtime flow are short and the user is waiting for them, so they always go **before** background runs in the queue. Background runs stop at `reserve_for_review` (e.g. 85% of the plan window), leaving the rest for interactive use. The usage % comes from the CLI when it reports it; otherwise the server estimates it from tokens used in the current window.
+
+**What to do at the limit** (`on_limit` in `factory.yaml`):
+
+| Option         | What happens                                                         |
+| -------------- | -------------------------------------------------------------------- |
+| `wait`         | Default. Pause and resume at reset.                                  |
+| `switch_agent` | Send waiting stages to the other provider (e.g. codex) if logged in. |
+| `api_key`      | Continue on an API key, up to a monthly `$` cap, then `wait`.        |
+
+**Still in place:**
+
+- **Max parallel runs** (default 2).
+- **No retry storms**: real errors back off and give up after N tries. A limit pause is not counted as a retry.
+- **No switching between accounts** of the same provider to get around limits.
+- Agents get **small, focused context** (spec + touch map), not the whole repo every time, so the plan lasts longer.
+
+### 8.3 One user, one login
+
+The product is **single-user** (decided). The only person using the instance is the owner of the logged-in plan.
+
+- **Why:** Anthropic says third parties must not route other users' requests through a Pro/Max plan. A team sharing one person's plan can count as that, and the account can get blocked. One user on their own plan avoids this.
+- **Still to watch:** heavy unattended use is less common than a person at a keyboard. We only use the official CLIs and never switch accounts to get around limits (§8.2). Re-check the current Anthropic and OpenAI terms before each release.
+- **Later (M4):** credentials sit behind one interface (`AgentCredentials`), so teams can be added with **per-user logins** or **API keys**, never one shared plan.
+
+---
+
+## 9. Data model (core)
+
+```mermaid
+erDiagram
+    REPO ||--o{ TASK : has
+    TASK ||--o| SPEC : has
+    TASK ||--o{ RUN : has
+    TASK ||--o{ APPROVAL : needs
+    RUN ||--o{ CHANGED_FILE : produces
+    CHANGED_FILE ||--o{ SYMBOL_LABEL : has
+    SYMBOL_LABEL ||--o{ ASK_THREAD : has
+    TASK ||--o{ FLOW : has
+    FLOW ||--o{ FLOW_STEP : has
+
+    TASK {
+        int id
+        text title
+        text state
+    }
+    SPEC {
+        text goal
+        json criteria
+        json touch_map
+    }
+    RUN {
+        text stage
+        text agent
+        text worktree
+        text status
+        int tokens
+    }
+    CHANGED_FILE {
+        text path
+        text class
+        text class_source
+        text summary
+    }
+    SYMBOL_LABEL {
+        text symbol
+        text word
+        text sentence
+        text change
+        text source
+    }
+    ASK_THREAD {
+        json messages
+    }
+    FLOW_STEP {
+        int n
+        text text
+        text file
+        text symbol
+        bool verified
+    }
+    APPROVAL {
+        text gate
+        text decision
+        datetime at
+    }
+```
+
+---
+
+## 10. Tech stack
+
+| Part        | Choice                                          | Why                                         |
+| ----------- | ----------------------------------------------- | ------------------------------------------- |
+| Server      | TypeScript on Node or Bun                       | Claude Agent SDK is TS; one language everywhere |
+| UI          | React + Monaco (or CodeMirror 6)                | Monaco has hover and inline widgets built in |
+| DB          | SQLite                                          | Zero setup on a home server                 |
+| Code intel  | tree-sitter + LSP (tsserver, pyright, rust-analyzer) | Symbols, references, call graph, citation checks |
+| Git         | worktree per task, GitHub via `gh` / GitHub App | Simple, isolated                            |
+| Auth        | one password, or none behind Tailscale          | Single user                                 |
+| Deploy      | One Docker image, access via LAN or Tailscale   | Home server friendly                        |
+| License     | Open source                                     | People need to trust what touches their code and login |
+
+**Languages supported first:** TypeScript/JavaScript, Python, Rust.
+
+**Frontend rules:** see [FRONTEND.md](FRONTEND.md) (plain CSS, few and wrapped dependencies, components styled from the parent).
+
+---
+
+## 11. Roadmap
+
+```mermaid
+flowchart LR
+    M1["<b>M1 · Review UI (MVP)</b><br/>point at any branch/PR<br/>hover · ask · flow · important/boring"]
+    M2["<b>M2 · Agents</b><br/>claude/codex runner<br/>worktrees · usage limiter"]
+    M3["<b>M3 · Pipeline</b><br/>board · spec + touch map<br/>gates · factory.yaml"]
+    M4["<b>M4 · Team + sync (later)</b><br/>accounts · GitHub Issues / Linear<br/>per-user logins only"]
+    M1 --> M2 --> M3 --> M4
+```
+
+### M1 — MVP: review UI only
+
+Proves the main idea on code that already exists (written by a human, Claude Code, anything).
+
+- [ ] Open a repo + branch (or GitHub PR) and compute the diff
+- [ ] Classify files from `factory.yaml` `importance` rules, with AI flags
+- [ ] Important files in full, boring files collapsed with summaries
+- [ ] Hover: one-word label + sentence (a separate pass over the diff, cached)
+- [ ] Ask: inline thread per symbol, saved as notes
+- [ ] Runtime flow: AI steps with verified file + symbol citations
+- [ ] TS/JS, Python, Rust
+- [ ] Runs in Docker, single user on their own login
+
+**Done when:** a reviewer can understand and approve a 500-line AI PR faster than on GitHub, and can say what the important parts do.
+
+### M2 — Agents
+
+Runner for `claude` and `codex`, worktrees, queue, usage meter, pause and resume at the plan limit (§8.2), labels written by the writing agent.
+
+### M3 — Pipeline
+
+Board, spec with touch map, the three gates, verify commands, PR creation.
+
+### M4 — Team and sync
+
+Only after the single-user product works. Accounts and roles, who-approved history, GitHub Issues / Linear sync. Each member signs in to **their own** plan or uses an API key. A shared plan is never supported.
+
+---
+
+## 12. Landscape (research, Dec 2026)
+
+| Product                    | What                                | Self-host | Use your own sub | Review / comprehension         |
+| -------------------------- | ----------------------------------- | --------- | ---------------- | ------------------------------ |
+| **Warp Factories**         | `factory.yaml`, foreman + role agents, gates | VPC option | via own harness | gates; merge stays human |
+| **T3 Code**                | GUI that drives claude/codex CLIs; adding workflows | ✅ | ✅ | diff pane + line comments |
+| Factory.ai (Droids)        | CLI + cloud agents                  | partial   | API keys only    | —                              |
+| Devin                      | Cloud SWE agent                     | ❌        | ChatGPT plan     | Devin Review (PR chat), DeepWiki |
+| GitHub Copilot agent       | Issue → draft PR                    | ❌        | ❌               | normal PR UI                   |
+| Cursor Cloud Agents        | Background agents                   | ❌        | ❌               | Bugbot, Graphite               |
+| OpenAI Codex cloud         | Cloud agent                         | ❌        | ✅ ChatGPT        | —                              |
+| Claude Code GH Actions     | Agent in CI                         | ✅ runners | ✅               | PR comments                    |
+| OpenHands                  | Open-source agent                   | ✅        | API keys         | —                              |
+| Conductor                  | Mac app, parallel agents            | local     | ✅               | diff view                      |
+| Vibe Kanban                | Kanban board running CLI agents     | ✅        | ✅               | diff view                      |
+| Sculptor (Imbue)           | Parallel agents in containers       | local     | ✅               | —                              |
+| CodeRabbit                 | AI PR review                        | ❌        | n/a              | walkthroughs, diagrams, "Change Stack" |
+| Linear agents              | Assign issue to an agent            | ❌        | varies           | —                              |
+
+**Gap we target:** nobody combines (a) a factory you host at home on your own subscription with (b) a review UI built for *understanding*: hover labels, ask-per-symbol, checked runtime flow, important/boring split.
+
+---
+
+## 13. Risks and open questions
+
+| Risk / question                                   | Plan                                                    |
+| ------------------------------------------------- | ------------------------------------------------------- |
+| Claude plan used by others → account blocked      | Single-user only; teams later with own logins/API keys  |
+| Automation hits the plan limit often              | Pause, resume same session at reset; review goes first  |
+| AI flow explanations can be wrong                 | Citation checks; ⚠ on unverified steps                  |
+| Provider policies change                          | Only use official binaries; keep an API-key backend      |
+| Labels go stale after new commits                 | Cache key = symbol + content hash; recompute on change  |
+| Language server setup in Docker (3 languages)     | Ship LSPs in the image; fall back to tree-sitter only   |
+| T3 Code may grow into this space                  | Stay focused on the comprehension UI; that's the moat   |
+| Product name                                      | Open                                                    |
