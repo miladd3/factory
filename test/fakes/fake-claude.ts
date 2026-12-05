@@ -21,6 +21,10 @@ export interface Step {
 }
 
 const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'status') {
+  console.log(JSON.stringify({ loggedIn: !process.env.FAKE_CLAUDE_LOGGED_OUT, authMethod: 'claude.ai' }))
+  process.exit(0)
+}
 if (args[0] === '--version') {
   console.log('9.9.9 (fake claude)')
   process.exit(0)

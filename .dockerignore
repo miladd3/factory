@@ -1,0 +1,9 @@
+node_modules
+data
+web/dist
+prototype
+deck
+test-results
+playwright-report
+.git
+e2e/.fixture.json

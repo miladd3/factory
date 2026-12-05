@@ -100,3 +100,15 @@ export function unrelated() { return 0 }
   assert.match(steps[4].note!, /no earlier step calls/)
   assert.match(steps[5].note!, /not found/)
 })
+
+test("flow: calls from a file's top level (tests, scripts) make the next step reachable", () => {
+  const index = new SymbolIndex()
+  index.add('src/math.js', 'export function add(a, b) {\n  return a + b\n}\nexport function unused() {}\n')
+  index.add('src/math.test.js', "import { test } from 'node:test'\nimport { add } from './math.js'\ntest('add', () => add(1, 2))\n")
+  const steps = verifySteps(index, [
+    { text: 'the test runs', file: 'src/math.test.js', symbol: 'test' },
+    { text: 'add is called', file: 'src/math.js', symbol: 'add' },
+    { text: 'unused is not', file: 'src/math.js', symbol: 'unused' },
+  ])
+  assert.deepEqual(steps.map((s) => [s.exists, s.verified]), [[false, false], [true, true], [true, false]])
+})

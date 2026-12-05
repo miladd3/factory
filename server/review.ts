@@ -462,6 +462,7 @@ export async function listFlows(key: string): Promise<Flow[]> {
 export function verifySteps(index: SymbolIndex, raw: { text: string; file: string; symbol: string }[]): FlowStep[] {
   const steps: FlowStep[] = []
   const path: Def[] = [] // verified symbols so far: the call stack we can return to
+  const files: string[] = [] // files of earlier steps: their top-level code can call later steps
   for (const [i, s] of raw.entries()) {
     const name = s.symbol.replace(/\(.*$/, '').split(/\.|::/).pop()!.trim()
     const file = s.file.replace(/^\.?\//, '').replace(/:\d+$/, '')
@@ -469,12 +470,13 @@ export function verifySteps(index: SymbolIndex, raw: { text: string; file: strin
     const elsewhere = here ? undefined : index.find(name)
     const exists = !!here
     // Reachable: first step, a return to an earlier step, or called by an earlier step.
-    const reachable = i === 0 || (!!here && path.some((d) => d === here || index.calls(d, name)))
+    const reachable = i === 0 || (!!here && (path.some((d) => d === here || index.calls(d, name)) || files.some((f) => index.fileCalls(f, name))))
     let note: string | undefined
     if (!exists) note = elsewhere ? `\`${name}\` is defined in ${elsewhere.file}, not ${file}` : `\`${name}\` not found in ${file}`
     else if (!reachable) note = `no earlier step calls \`${name}\``
     steps.push({ n: i + 1, text: s.text, file, symbol: name, exists, reachable, verified: exists && reachable, line: here?.startLine, note })
     if (here && reachable) path.push(here)
+    if (index.files.has(file)) files.push(file)
   }
   return steps
 }

@@ -45,10 +45,19 @@ export function createClaude(report: UsageReporter): Provider {
 
     async available() {
       if (availableCache && Date.now() - availableCache.at < 60_000) return availableCache.ok
+      // `claude auth status` prints {"loggedIn": …} without any token.
       const ok = await new Promise<boolean>((resolve) => {
-        const p = spawn(env.claudeBin, ['--version'], { stdio: 'ignore' })
+        const p = spawn(env.claudeBin, ['auth', 'status'], { stdio: ['ignore', 'pipe', 'ignore'] })
+        let out = ''
+        p.stdout.on('data', (c) => (out += c))
         p.on('error', () => resolve(false))
-        p.on('close', (code) => resolve(code === 0))
+        p.on('close', () => {
+          try {
+            resolve(JSON.parse(out).loggedIn === true)
+          } catch {
+            resolve(false)
+          }
+        })
       })
       availableCache = { at: Date.now(), ok }
       return ok
