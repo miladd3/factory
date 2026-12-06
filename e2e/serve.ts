@@ -20,16 +20,27 @@ gates: { spec_approval: true, code_review: important_only, merge: human }
 verify:
   commands: ["test -f src/billing/feature.ts"]
 git: { host: github, branch_prefix: factory/ }
+preview: { command: "node preview.mjs", path: / }
+`
+// The app the preview runs: lists the billing files, so the task's branch and the base look different.
+const PREVIEW_APP = `import { createServer } from 'node:http'
+import { readdirSync } from 'node:fs'
+createServer((q, s) => { s.setHeader('content-type', 'text/html'); s.end('<h1>Billing files</h1><ul>' + readdirSync('src/billing').sort().map((f) => '<li>' + f + '</li>').join('') + '</ul>') })
+  .listen(Number(process.env.PORT), '127.0.0.1')
 `
 const fixture: Record<string, unknown> = { dataDir }
 const repos: Record<string, string> = {}
 for (const project of ['desktop', 'mobile']) {
   const shop = makeShop(join(dataDir, `shop-${project}`))
-  const pipe = makeRepo({ 'factory.yaml': PIPELINE_YAML, 'src/billing/charge.ts': 'export function charge() {\n  return 1\n}\n' }, join(dataDir, `pipe-${project}`))
+  const pipe = makeRepo({ 'factory.yaml': PIPELINE_YAML, 'preview.mjs': PREVIEW_APP, 'src/billing/charge.ts': 'export function charge() {\n  return 1\n}\n' }, join(dataDir, `pipe-${project}`))
   const bare = addOrigin(pipe)
   git(pipe, 'push', '-q', 'origin', 'main')
   repos[`me/pipe-${project}`] = bare
-  fixture[project] = { shop, pipe, slug: `me/pipe-${project}` }
+  // A second repo for conversation.spec.ts, so its merges never conflict with pipeline.spec.ts's.
+  const talk = makeRepo({ 'factory.yaml': PIPELINE_YAML, 'preview.mjs': PREVIEW_APP, 'src/billing/charge.ts': 'export function charge() {\n  return 1\n}\n' }, join(dataDir, `talk-${project}`))
+  repos[`me/talk-${project}`] = addOrigin(talk)
+  git(talk, 'push', '-q', 'origin', 'main')
+  fixture[project] = { shop, pipe, slug: `me/pipe-${project}`, talk: { pipe: talk, slug: `me/talk-${project}` } }
 }
 const gh = await startFakeGitHub({ repos, token: 'e2e-token' })
 

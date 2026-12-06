@@ -2,7 +2,8 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import BaseButton from './BaseButton.vue'
 import { renderMarkdown } from '@/lib/markdown'
-import type { AskThread } from '@shared/types'
+import type { AskThread, ReviewComment } from '@shared/types'
+import type { FixTarget } from '@/composables/useComments'
 
 const props = defineProps<{
   active: { file: string; symbol: string } | null
@@ -16,15 +17,52 @@ const props = defineProps<{
   focusRequest: number
   /** What the active symbol does, shown under its name (hover isn't available on touch screens). */
   label?: { word: string; sentence: string } | null
+  /** Asking for a fix: where it points. Shown instead of the Ask thread while set. */
+  fix?: FixTarget | null
+  comments?: ReviewComment[]
+  fixSaving?: boolean
+  fixError?: string | null
+  /** The review belongs to a task, so fixes can go to its agent. */
+  canSendFixes?: boolean
 }>()
-const emit = defineEmits<{ send: [question: string]; focus: [file: string, symbol: string]; close: []; dismiss: [] }>()
+const emit = defineEmits<{
+  send: [question: string]; focus: [file: string, symbol: string]; close: []; dismiss: []
+  addFix: [text: string]; removeFix: [id: number]; gotoFix: [c: ReviewComment]; fixFrom: [file: string, symbol: string]
+  closeFix: []; sendFixes: []
+}>()
+
+const fixDraft = ref('')
+const fixInput = ref<HTMLTextAreaElement>()
+const fixKey = computed(() => (props.fix ? `fix|${props.fix.file}|${props.fix.line ?? ''}|${props.fix.symbol ?? ''}` : null))
+const openFixes = computed(() => (props.comments ?? []).filter((c) => c.status === 'open'))
+const sentFixes = computed(() => (props.comments ?? []).filter((c) => c.status === 'sent'))
+/** Fixes already asked for at this place. */
+const fixesHere = computed(() => openFixes.value.filter((c) =>
+  c.file === props.fix?.file && (props.fix.line ? c.line === props.fix.line : c.symbol === props.fix.symbol)))
+function fixWhere(c: { file: string; line?: number; symbol?: string }) {
+  return `${c.file}${c.line ? `:${c.line}` : ''}${c.symbol ? ` · ${c.symbol}` : ''}`
+}
+function submitFix() {
+  const text = fixDraft.value.trim()
+  if (!text || props.fixSaving) return
+  emit('addFix', text)
+}
+watch(() => props.fixSaving, (now, was) => {
+  if (was && !now && !props.fixError) fixDraft.value = ''
+})
+watch(fixKey, async (k) => {
+  fixDraft.value = ''
+  if (!k) return
+  await nextTick()
+  fixInput.value?.focus({ preventScroll: true })
+})
 
 const SUGGESTIONS = ['What does this do, in plain words?', 'Why did this change?', 'What could break?']
 const draft = ref('')
 const input = ref<HTMLTextAreaElement>()
 const scroller = ref<HTMLElement>()
 /** Changes whenever a different name is opened, so the panel replays its entrance. */
-const activeKey = computed(() => (props.active ? `${props.active.file}|${props.active.symbol}` : 'notes'))
+const activeKey = computed(() => fixKey.value ?? (props.active ? `${props.active.file}|${props.active.symbol}` : 'notes'))
 
 function submit(q = draft.value) {
   const text = q.trim()
@@ -59,8 +97,44 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion, props.sendErr
 
 <template>
   <aside class="ask-panel">
-    <Transition name="ask-panel-swap" mode="out-in" @after-enter="focusInput">
-      <div v-if="active" :key="activeKey" class="ask-panel-view">
+    <Transition name="ask-panel-swap" mode="out-in" @after-enter="fix ? fixInput?.focus({ preventScroll: true }) : focusInput()">
+      <div v-if="fix" :key="activeKey" class="ask-panel-view">
+        <header class="ask-panel-header">
+          <div class="ask-panel-title">
+            <span class="ask-panel-kicker">Ask for a fix</span>
+            <code class="ask-panel-symbol">{{ fix.line ? `line ${fix.line}` : fix.symbol }}</code>
+            <span class="ask-panel-file">{{ fix.file }}</span>
+          </div>
+          <button class="ask-panel-close" type="button" aria-label="Back to notes" @click="emit('closeFix')">✕</button>
+        </header>
+        <div class="ask-panel-messages">
+          <p class="ask-panel-hint">
+            Say what should change. It is saved as a change request; {{ canSendFixes ? 'the agent gets all of them when you press Request changes.' : 'they go out with Request changes.' }}
+          </p>
+          <ul v-if="fixesHere.length" class="ask-panel-fixes">
+            <li v-for="c in fixesHere" :key="c.id" class="ask-panel-fix">
+              <span class="ask-panel-fix-text">{{ c.text }}</span>
+              <button class="ask-panel-fix-remove" type="button" :aria-label="`Remove fix: ${c.text}`" @click="emit('removeFix', c.id)">✕</button>
+            </li>
+          </ul>
+          <p v-if="fixError" class="ask-panel-error">{{ fixError }}</p>
+        </div>
+        <form class="ask-panel-form" @submit.prevent="submitFix">
+          <textarea
+            ref="fixInput"
+            v-model="fixDraft"
+            class="ask-panel-input"
+            rows="3"
+            :placeholder="fix.line ? `What should change on line ${fix.line}?` : `What should change about ${fix.symbol}?`"
+            aria-label="What should change"
+            @keydown.enter.exact.prevent="submitFix"
+            @keydown.esc="emit('closeFix')"
+          />
+          <BaseButton type="submit" variant="primary" :disabled="fixSaving || !fixDraft.trim()">Add fix</BaseButton>
+        </form>
+      </div>
+
+      <div v-else-if="active" :key="activeKey" class="ask-panel-view">
         <header class="ask-panel-header">
           <div class="ask-panel-title">
             <span class="ask-panel-kicker">Ask about</span>
@@ -106,16 +180,42 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion, props.sendErr
           />
           <BaseButton type="submit" variant="primary" :disabled="sending || !draft.trim()">Ask</BaseButton>
         </form>
+        <button class="ask-panel-tofix" type="button" @click="emit('fixFrom', active.file, active.symbol)">
+          Ask for a fix to <code>{{ active.symbol }}</code> instead
+        </button>
       </div>
 
       <div v-else key="notes" class="ask-panel-view">
         <header class="ask-panel-header ask-panel-header--plain">
-          <h2 class="ask-panel-heading">Review notes <span>{{ threads.length }}</span></h2>
+          <h2 class="ask-panel-heading">Review notes <span>{{ threads.length + openFixes.length }}</span></h2>
           <button class="ask-panel-dismiss" type="button" aria-label="Close notes" @click="emit('dismiss')">✕</button>
         </header>
         <div class="ask-panel-messages ask-panel-messages--notes">
-          <p v-if="threads.length === 0" class="ask-panel-hint">
+          <section v-if="openFixes.length || sentFixes.length" class="ask-panel-requests" aria-label="Change requests">
+            <h3 class="ask-panel-subheading">Change requests <span>{{ openFixes.length }} open</span></h3>
+            <ul class="ask-panel-fixes">
+              <li v-for="c in openFixes" :key="c.id" class="ask-panel-fix">
+                <button class="ask-panel-fix-go" type="button" @click="emit('gotoFix', c)">
+                  <span class="ask-panel-fix-where">{{ fixWhere(c) }}</span>
+                  <span class="ask-panel-fix-text">{{ c.text }}</span>
+                </button>
+                <button class="ask-panel-fix-remove" type="button" :aria-label="`Remove fix: ${c.text}`" @click="emit('removeFix', c.id)">✕</button>
+              </li>
+              <li v-for="c in sentFixes" :key="c.id" class="ask-panel-fix ask-panel-fix--sent">
+                <button class="ask-panel-fix-go" type="button" @click="emit('gotoFix', c)">
+                  <span class="ask-panel-fix-where">{{ fixWhere(c) }} · sent</span>
+                  <span class="ask-panel-fix-text">{{ c.text }}</span>
+                </button>
+              </li>
+            </ul>
+            <BaseButton v-if="openFixes.length" variant="danger" class="ask-panel-send-fixes" @click="emit('sendFixes')">
+              {{ canSendFixes ? `Send ${openFixes.length} fix${openFixes.length === 1 ? '' : 'es'} to the agent` : `Request changes (${openFixes.length})` }}
+            </BaseButton>
+            <h3 v-if="threads.length" class="ask-panel-subheading">Questions</h3>
+          </section>
+          <p v-if="threads.length === 0 && !openFixes.length && !sentFixes.length" class="ask-panel-hint">
             Hover an underlined name to see what it does. Click it to ask a question here. Answers are saved as notes.
+            Click a line number to ask for a fix on that line.
           </p>
           <button
             v-for="t in threads"
@@ -264,6 +364,67 @@ watch(() => [props.thread?.messages.length, props.pendingQuestion, props.sendErr
 @keyframes ask-panel-input-flash {
   0% { background: var(--color-select); }
   100% { background: var(--color-surface); }
+}
+.ask-panel-requests { display: flex; flex-direction: column; gap: var(--space-2); padding-bottom: var(--space-2); }
+.ask-panel-subheading {
+  margin: var(--space-2) var(--space-2) 0;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  & span { font-weight: 400; color: var(--color-text-muted); text-transform: none; letter-spacing: 0; margin-left: 4px; }
+}
+.ask-panel-fixes { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.ask-panel-fix {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  border-left: 3px solid var(--color-select);
+  background: var(--color-select-soft);
+}
+.ask-panel-fix--sent { border-left-color: var(--color-border); background: none; opacity: 0.75; }
+.ask-panel-fix-go {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--space-2);
+  border: none;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  &:hover { background: var(--color-select-soft); }
+}
+.ask-panel-fix > .ask-panel-fix-text { flex: 1; padding: var(--space-2); }
+.ask-panel-fix-where { font-family: var(--font-name); font-size: var(--text-xs); color: var(--color-text-muted); overflow-wrap: anywhere; }
+.ask-panel-fix-text { font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-panel-fix-remove {
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
+  border: none;
+  background: none;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  &:hover { color: var(--color-important); }
+}
+.ask-panel-send-fixes { align-self: flex-start; margin: 0 var(--space-2); }
+.ask-panel-tofix {
+  margin: 0 var(--space-4) var(--space-3);
+  padding: 0;
+  border: none;
+  background: none;
+  align-self: flex-start;
+  font-size: var(--text-sm);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  & code { font-family: var(--font-name); }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .ask-panel-fix-remove { min-width: 36px; min-height: 36px; }
+  .ask-panel-tofix { min-height: 36px; }
 }
 .ask-panel-hint { margin: 0; padding: var(--space-2); color: var(--color-text-muted); font-size: var(--text-sm); }
 .ask-panel-note {

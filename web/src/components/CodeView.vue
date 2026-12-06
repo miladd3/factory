@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The only component that mounts the editor (FRONTEND.md §4).
 import { h, onBeforeUnmount, onMounted, reactive, ref, render, watch } from 'vue'
-import { createEditor, type CodeEditor } from '@/lib/editor'
+import { createEditor, type CodeEditor, type LineNote } from '@/lib/editor'
 import SymbolHoverCard from './SymbolHoverCard.vue'
 import type { FileView, HoverInfo } from '@shared/types'
 
@@ -10,8 +10,10 @@ const props = defineProps<{
   resolveHover: (symbol: string, generate: boolean) => Promise<HoverInfo | null>
   /** Name currently being asked about; highlighted in the code. */
   activeSymbol?: string | null
+  /** Open change requests on lines of this file. */
+  lineNotes?: LineNote[]
 }>()
-const emit = defineEmits<{ ask: [symbol: string] }>()
+const emit = defineEmits<{ ask: [symbol: string]; fix: [symbol: string]; line: [line: number] }>()
 
 const host = ref<HTMLElement>()
 let editor: CodeEditor | null = null // kept out of Vue reactivity
@@ -21,7 +23,7 @@ function hoverCard(symbol: string) {
   const state = reactive({ info: null as HoverInfo | null, loading: true, labeling: false })
   let alive = true
   const draw = () => {
-    if (alive) render(h(SymbolHoverCard, { symbol, ...state, onAsk: () => emit('ask', symbol) }), dom)
+    if (alive) render(h(SymbolHoverCard, { symbol, ...state, onAsk: () => emit('ask', symbol), onFix: () => emit('fix', symbol) }), dom)
   }
   draw()
   props.resolveHover(symbol, false).then(async (info) => {
@@ -45,15 +47,17 @@ function load() {
     symbols: props.file.knownSymbols,
   })
   editor?.setActiveSymbol(props.activeSymbol ?? null)
+  editor?.setLineNotes(props.lineNotes ?? [])
 }
 
 onMounted(() => {
-  editor = createEditor(host.value!, { hover: hoverCard, click: (s) => emit('ask', s) })
+  editor = createEditor(host.value!, { hover: hoverCard, click: (s) => emit('ask', s), line: (n) => emit('line', n) })
   load()
 })
 onBeforeUnmount(() => editor?.destroy())
 watch(() => props.file, load)
 watch(() => props.activeSymbol, (name) => editor?.setActiveSymbol(name ?? null))
+watch(() => props.lineNotes, (notes) => editor?.setLineNotes(notes ?? []), { deep: true })
 
 defineExpose({ revealLine: (line: number) => editor?.revealLine(line) })
 </script>

@@ -5,6 +5,8 @@ import { useReview, useFileView } from '@/composables/useReview'
 import { useHover } from '@/composables/useHover'
 import { useAsk } from '@/composables/useAsk'
 import { useFlows } from '@/composables/useFlows'
+import { useComments, type FixTarget } from '@/composables/useComments'
+import { getJson } from '@/lib/http'
 import ReviewHeader from '@/components/ReviewHeader.vue'
 import FileList from '@/components/FileList.vue'
 import FileHeader from '@/components/FileHeader.vue'
@@ -12,7 +14,7 @@ import FlowPanel from '@/components/FlowPanel.vue'
 import AskPanel from '@/components/AskPanel.vue'
 import CodeView from '@/components/CodeView.vue'
 import TabBar from '@/components/TabBar.vue'
-import type { Decision, FlowStep } from '@shared/types'
+import type { Decision, FlowStep, ReviewComment, TaskDetail } from '@shared/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -22,6 +24,10 @@ const fileView = useFileView(key)
 const hover = useHover(key)
 const ask = useAsk(key)
 const flows = useFlows(key)
+const fixes = useComments(key)
+/** Asking for a fix: where it points (a line, or a name). */
+const fix = ref<FixTarget | null>(null)
+const previewable = ref(false)
 
 const codeView = ref<InstanceType<typeof CodeView>>()
 const selectedPath = computed(() => (route.query.file as string | undefined) ?? important.value[0]?.path ?? review.value?.files[0]?.path)
@@ -32,7 +38,7 @@ let pendingLine: number | null = null
 // Phone layout: the sidebar is a drawer and Ask is a bottom sheet.
 const drawerOpen = ref(false)
 const notesOpen = ref(false)
-const sheetOpen = computed(() => !!ask.active.value || notesOpen.value)
+const sheetOpen = computed(() => !!ask.active.value || !!fix.value || notesOpen.value)
 
 // The label is shown in the Ask header, so touch screens (no hover) still get it.
 const activeLabel = ref<{ word: string; sentence: string } | null>(null)
@@ -49,8 +55,27 @@ function closeAsk() {
 
 function dismissSheet() {
   ask.active.value = null
+  fix.value = null
   notesOpen.value = false
 }
+
+function fixLine(line: number) {
+  const f = fileView.view.value
+  if (f) fix.value = { file: f.path, line, source: 'line' }
+}
+function fixSymbol(symbol: string, source: FixTarget['source'] = 'symbol', file = fileView.view.value?.path) {
+  if (file) fix.value = { file, symbol, source }
+}
+async function addFix(text: string) {
+  if (fix.value && (await fixes.add(fix.value, text))) fix.value = null
+}
+function gotoFix(c: ReviewComment) {
+  fix.value = null
+  ask.active.value = null
+  notesOpen.value = false
+  select(c.file, c.line)
+}
+const currentLineNotes = computed(() => fixes.lineNotes(fileView.view.value?.path))
 
 const activeSymbol = computed(() =>
   ask.active.value && ask.active.value.file === fileView.view.value?.path ? ask.active.value.symbol : null)
@@ -88,6 +113,10 @@ onMounted(async () => {
     if (selectedPath.value) fileView.load(selectedPath.value)
     ask.load()
     flows.load()
+    fixes.load()
+    if (review.value.taskId) {
+      getJson<TaskDetail>(`/tasks/${review.value.taskId}`).then((t) => (previewable.value = t.previewable)).catch(() => {})
+    }
   }
 })
 
@@ -96,6 +125,7 @@ async function onDecide(decision: Decision, comment?: string) {
   decideError.value = null
   try {
     await decide(decision, comment)
+    void fixes.load()
     // A task's review hands back to the pipeline: show the task next.
     if (review.value?.taskId) router.push(`/tasks/${review.value.taskId}`)
   } catch (e) {
@@ -130,6 +160,8 @@ function toggleClass() {
         :can-approve="canApprove"
         :waiting-for-ai="waitingForAi"
         :error="decideError"
+        :open-fixes="fixes.open.value.length"
+        :previewable="previewable"
         @decide="onDecide"
         @retry="retryAi"
       />
@@ -140,7 +172,7 @@ function toggleClass() {
           <span class="review-view-mobilebar-name">{{ selectedPath?.split('/').pop() ?? 'Files' }}</span>
         </button>
         <button class="review-view-mobilebar-notes" type="button" @click="notesOpen = true">
-          Notes {{ ask.threads.value.length }}
+          Notes {{ ask.threads.value.length }}<template v-if="fixes.open.value.length"> · {{ fixes.open.value.length }} fix{{ fixes.open.value.length === 1 ? '' : 'es' }}</template>
         </button>
       </div>
 
@@ -194,7 +226,10 @@ function toggleClass() {
             :file="fileView.view.value"
             :resolve-hover="(s, g) => hover.get(fileView.view.value!.path, s, g)"
             :active-symbol="activeSymbol"
-            @ask="(s) => ask.focus(fileView.view.value!.path, s)"
+            :line-notes="currentLineNotes"
+            @ask="(s) => { fix = null; ask.focus(fileView.view.value!.path, s) }"
+            @fix="(s) => fixSymbol(s)"
+            @line="fixLine"
           />
         </main>
 
@@ -208,10 +243,21 @@ function toggleClass() {
           :send-error="ask.sendError.value"
           :focus-request="ask.focusRequest.value"
           :label="activeLabel"
+          :fix="fix"
+          :comments="fixes.comments.value"
+          :fix-saving="fixes.saving.value"
+          :fix-error="fixes.error.value"
+          :can-send-fixes="!!review.taskId"
           @send="ask.send"
           @focus="ask.focus"
           @close="notesOpen ? closeAsk() : dismissSheet()"
           @dismiss="dismissSheet"
+          @add-fix="addFix"
+          @remove-fix="fixes.remove"
+          @goto-fix="gotoFix"
+          @fix-from="(file, symbol) => fixSymbol(symbol, 'ask', file)"
+          @close-fix="fix = null; if (!ask.active.value && !notesOpen) dismissSheet()"
+          @send-fixes="onDecide('changes_requested')"
         />
       </div>
     </template>

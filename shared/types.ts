@@ -29,6 +29,8 @@ export interface FactoryConfig {
   gates: { spec_approval: boolean; code_review: 'all' | 'important_only' | 'off'; merge: 'human' }
   verify: { commands: string[] }
   git: { host: 'github' | 'none'; branch_prefix: string }
+  /** How to run the app from a task's worktree, to try the change (PORT is set; null = no preview). */
+  preview: { command: string | null; path: string }
 }
 
 export interface ConfigDoc {
@@ -200,9 +202,14 @@ export const TASK_STATES: TaskState[] = [
 ]
 
 export interface TouchItem {
+  /** Repo-relative path, or a glob for a locked path the human added. */
   path: string
   why: string
   class: FileClass
+  /** 'human' when the human picked the class on the spec; it then wins in the review too. */
+  classSource?: 'rule' | 'human'
+  /** The agent must not change this path ("Don't touch"). */
+  locked?: boolean
 }
 
 export interface TaskSpec {
@@ -219,6 +226,8 @@ export interface Approval {
   decision: Decision
   comment?: string
   at: string
+  /** The approval came from this message typed on the task (the timeline shows the message). */
+  messageId?: number
 }
 
 export interface VerifyResult {
@@ -267,8 +276,34 @@ export interface RunEvent {
   id: number
   runId: number
   at: string
-  kind: 'text' | 'tool' | 'status' | 'error'
+  /** locked: the agent changed locked paths (text = the paths, one per line); Factory reverted them. */
+  kind: 'text' | 'tool' | 'status' | 'error' | 'locked'
   text: string
+}
+
+/** What a message the human typed on a task did, decided by the task's state when it was sent. */
+export type MessageEffect =
+  | 'steer'         // went into the running (or queued) AI stage
+  | 'spec_changes'  // asked for a new spec
+  | 'answer'        // answered the agent's question
+  | 'code_changes'  // sent the code back to the agent
+  | 'retry'         // restarted a failed task with this message
+
+export interface TaskMessage {
+  id: number
+  at: string
+  text: string
+  effect: MessageEffect
+}
+
+/** A file changed in a task's worktree so far (committed or not). */
+export interface TaskChange {
+  path: string
+  status: 'added' | 'modified' | 'deleted'
+  additions: number
+  deletions: number
+  class: FileClass
+  locked: boolean
 }
 
 export interface Task {
@@ -288,6 +323,8 @@ export interface Task {
   attempts: number
   pr?: { number: number; url: string }
   reviewKey?: string
+  /** The task this one continues (a follow-up). */
+  parentId?: number
   createdAt: string
   updatedAt: string
 }
@@ -295,11 +332,52 @@ export interface Task {
 export interface TaskDetail extends Task {
   repo: Repo
   spec?: TaskSpec
+  /** The spec as the agent wrote it, before the human's edits (to show what the human changed). */
+  originalSpec?: TaskSpec
   approvals: Approval[]
   runs: Run[]
   verify?: VerifyReport
   /** Feedback the next implement run will get (request-changes comments, failed checks). */
   feedback: string[]
+  /** What the human typed on the task, oldest first. */
+  messages: TaskMessage[]
+  /** Follow-up tasks started from this one. */
+  children: { id: number; title: string; state: TaskState }[]
+  /** The repo has a preview command (factory.yaml preview.command). */
+  previewable: boolean
+}
+
+// ---------------------------------------------------------------- preview (try the change)
+
+export type PreviewTarget = 'task' | 'base'
+
+export interface PreviewState {
+  target: PreviewTarget
+  status: 'starting' | 'running' | 'failed' | 'stopped'
+  port?: number
+  /** Path to open, from factory.yaml preview.path. */
+  path: string
+  /** The commit the base preview runs (base only). */
+  sha?: string
+  error?: string
+  /** Last lines of the command's output. */
+  output: string
+}
+
+// ---------------------------------------------------------------- review change requests (SPEC §6, "Fix this")
+
+export interface ReviewComment {
+  id: number
+  file: string
+  /** 1-based line in the new file, for a comment on a line. */
+  line?: number
+  /** The name it is about, for a fix from a hover card or an Ask thread. */
+  symbol?: string
+  text: string
+  source: 'line' | 'symbol' | 'ask'
+  /** open = part of the next change request; sent = went to the agent. */
+  status: 'open' | 'sent'
+  at: string
 }
 
 // ---------------------------------------------------------------- usage (SPEC §8.2)
@@ -333,4 +411,5 @@ export type ServerEvent =
   | { type: 'run'; taskId: number; runId: number }
   | { type: 'run_log'; taskId: number; runId: number; event: RunEvent }
   | { type: 'usage' }
+  | { type: 'preview'; taskId: number }
   | { type: 'notify'; title: string; body: string; taskId?: number }

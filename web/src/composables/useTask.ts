@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { deleteJson, getJson, HttpError, postJson } from '@/lib/http'
 import { useServerEvents } from '@/composables/useServerEvents'
 import { NEEDS_YOU } from '@/lib/format'
-import type { RunEvent, RunStage, TaskDetail, TaskState } from '@shared/types'
+import type { RunEvent, RunStage, Task, TaskChange, TaskDetail, TaskSpec, TaskState } from '@shared/types'
 
 export type StageStatus = 'done' | 'current' | 'waiting' | 'failed'
 export interface StageItem {
@@ -14,7 +14,10 @@ export interface StageItem {
   needsYou: boolean
 }
 
-export type TaskAction = 'start' | 'spec' | 'answer' | 'retry' | 'merge' | 'delete'
+export type TaskAction = 'start' | 'spec' | 'answer' | 'retry' | 'merge' | 'delete' | 'message' | 'unlock' | 'follow-up'
+
+/** The editable part of a spec (what the human sends back on the spec gate). */
+export type SpecDraft = Omit<TaskSpec, 'updatedAt'>
 
 const STAGES: { id: StageItem['id']; label: string }[] = [
   { id: 'spec', label: 'Spec' },
@@ -75,7 +78,6 @@ export function useTask(id: () => number) {
       if (seq !== loadSeq) return
       task.value = t
       loadError.value = null
-      autoOpen(t)
     } catch (e) {
       if (seq === loadSeq) loadError.value = (e as Error).message
     } finally {
@@ -100,7 +102,22 @@ export function useTask(id: () => number) {
 
   const base = () => `/tasks/${id()}`
   const start = () => act('start', () => postJson(`${base()}/start`))
-  const approveSpec = () => act('spec', () => postJson(`${base()}/spec`, { decision: 'approved' }))
+  const approveSpec = (spec?: SpecDraft) => act('spec', () => postJson(`${base()}/spec`, { decision: 'approved', spec }))
+  /** Type on the task: what it does depends on the state (see MessageEffect). */
+  const send = (text: string, spec?: SpecDraft) => act('message', () => postJson(`${base()}/messages`, { text, spec }))
+  const unlock = (path: string) => act('unlock', () => postJson(`${base()}/unlock`, { path }))
+  async function followUp(input: { text: string; picks: number[]; start: boolean }): Promise<Task | null> {
+    busy.value = 'follow-up'
+    actionError.value = null
+    try {
+      return await postJson<Task>(`${base()}/follow-up`, input)
+    } catch (e) {
+      actionError.value = { action: 'follow-up', message: (e as Error).message }
+      return null
+    } finally {
+      busy.value = null
+    }
+  }
   const requestSpecChanges = (comment: string) =>
     act('spec', () => postJson(`${base()}/spec`, { decision: 'changes_requested', comment }))
   const answer = (text: string) => act('answer', () => postJson(`${base()}/answer`, { answer: text }))
@@ -133,7 +150,6 @@ export function useTask(id: () => number) {
   const logs = reactive(new Map<number, RunEvent[]>())
   const logErrors = reactive(new Map<number, string>())
   const openRuns = reactive(new Set<number>())
-  const autoOpened = new Set<number>()
 
   async function loadLog(runId: number) {
     const have = logs.get(runId) ?? []
@@ -160,20 +176,52 @@ export function useTask(id: () => number) {
     void loadLog(runId)
   }
 
-  /** Open the newest running run once, so the live log shows without a tap. */
-  function autoOpen(t: TaskDetail) {
-    const running = t.runs.find((r) => r.status === 'running')
-    if (!running || autoOpened.has(running.id)) return
-    autoOpened.add(running.id)
-    if (!openRuns.has(running.id)) toggleRun(running.id)
+  // ------------------------------------------------------------ timeline notes, activity, changed files
+
+  /** What the agents said (text, errors, locked-path reverts), for the timeline. */
+  const notes = ref<RunEvent[]>([])
+  /** The latest thing the running agent did (a tool call), per run. */
+  const activity = reactive(new Map<number, string>())
+  const changes = ref<TaskChange[]>([])
+
+  async function loadNotes() {
+    const taskId = id()
+    const after = notes.value.at(-1)?.id ?? 0
+    try {
+      const more = await getJson<RunEvent[]>(`/tasks/${taskId}/notes?after=${after}`)
+      if (taskId === id()) addNotes(more)
+    } catch { /* the next event retries */ }
+  }
+  function addNotes(events: RunEvent[]) {
+    let last = notes.value.at(-1)?.id ?? 0
+    const add = events.filter((ev) => ev.id > last && ((last = ev.id), true))
+    if (add.length) notes.value = [...notes.value, ...add]
+  }
+
+  let changesTimer: ReturnType<typeof setTimeout> | undefined
+  function loadChangesSoon(ms = 800) {
+    clearTimeout(changesTimer)
+    changesTimer = setTimeout(async () => {
+      const taskId = id()
+      const list = await getJson<TaskChange[]>(`/tasks/${taskId}/changes`).catch(() => null)
+      if (list && taskId === id()) changes.value = list
+    }, ms)
   }
 
   // ------------------------------------------------------------ live updates
 
   useServerEvents((e) => {
     if (!('taskId' in e) || e.taskId !== id()) return
-    if (e.type === 'task' || e.type === 'run') void load()
-    else if (e.type === 'run_log' && logs.has(e.runId)) append(e.runId, [e.event])
+    if (e.type === 'task' || e.type === 'run') {
+      void load()
+      loadChangesSoon()
+    } else if (e.type === 'run_log') {
+      if (logs.has(e.runId)) append(e.runId, [e.event])
+      if (e.event.kind === 'tool') {
+        activity.set(e.runId, e.event.text)
+        loadChangesSoon(1500)
+      } else if (e.event.kind === 'text' || e.event.kind === 'error' || e.event.kind === 'locked') void loadNotes()
+    }
   })
 
   watch(id, () => {
@@ -184,14 +232,19 @@ export function useTask(id: () => number) {
     logs.clear()
     logErrors.clear()
     openRuns.clear()
-    autoOpened.clear()
+    notes.value = []
+    activity.clear()
+    changes.value = []
     void load()
+    void loadNotes()
+    loadChangesSoon(0)
   }, { immediate: true })
 
   return {
     task, loadError, loading, stages,
     busy, actionError, mergeByHand,
-    load, start, approveSpec, requestSpecChanges, answer, retry, merge, remove,
+    load, start, approveSpec, requestSpecChanges, answer, retry, merge, remove, send, unlock, followUp,
     logs, logErrors, openRuns, toggleRun,
+    notes, activity, changes,
   }
 }

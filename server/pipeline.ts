@@ -2,12 +2,13 @@
 // Runs go through the queue as background work and survive limit pauses and server restarts (SPEC §8.2).
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { matchesGlob, resolve } from 'node:path'
 import * as db from './db.ts'
 import * as git from './git.ts'
 import * as repos from './repos.ts'
 import * as review from './review.ts'
 import * as usage from './usage.ts'
+import * as preview from './preview.ts'
 import { env } from './env.ts'
 import { emit, notify } from './events.ts'
 import { HttpError } from './repos.ts'
@@ -18,8 +19,8 @@ import { providers } from './agents/index.ts'
 import { LimitError, type AgentRequest } from './agents/types.ts'
 import { host as defaultHost, type GitHost } from './github.ts'
 import type {
-  Approval, Decision, FactoryConfig, Gate, ProviderName, Run, RunEvent, RunStage, Task, TaskDetail, TaskSpec, TaskState,
-  VerifyReport, VerifyResult,
+  Approval, Decision, FactoryConfig, FileClass, Gate, MessageEffect, ProviderName, Run, RunEvent, RunStage, Task, TaskChange,
+  TaskDetail, TaskMessage, TaskSpec, TaskState, TouchItem, VerifyReport, VerifyResult,
 } from '../shared/types.ts'
 
 let gitHost: GitHost = defaultHost
@@ -34,6 +35,7 @@ interface TaskRow {
   id: number; repo_id: number; title: string; body: string; state: TaskState; base: string; branch: string | null
   worktree: string | null; limit_until: number | null; question: string | null; error: string | null; attempts: number
   pr_number: number | null; pr_url: string | null; review_key: string | null; feedback: string; created_at: string; updated_at: string
+  parent_id: number | null
 }
 interface RunRow {
   id: number; task_id: number; stage: RunStage; agent: ProviderName; status: Run['status']; session_id: string | null
@@ -45,7 +47,7 @@ const toTask = (r: TaskRow): Task => ({
   branch: r.branch ?? undefined, worktree: r.worktree ?? undefined, limitUntil: r.limit_until && r.limit_until > Date.now() ? r.limit_until : undefined,
   question: r.question ?? undefined, error: r.error ?? undefined, attempts: r.attempts,
   pr: r.pr_number ? { number: r.pr_number, url: r.pr_url ?? '' } : undefined, reviewKey: r.review_key ?? undefined,
-  createdAt: r.created_at, updatedAt: r.updated_at,
+  parentId: r.parent_id ?? undefined, createdAt: r.created_at, updatedAt: r.updated_at,
 })
 const toRun = (r: RunRow): Run => ({
   id: r.id, taskId: r.task_id, stage: r.stage, agent: r.agent, status: r.status, sessionId: r.session_id ?? undefined,
@@ -119,25 +121,51 @@ async function assertConfigOk(repoPath: string) {
   if (doc.problems.length) throw new HttpError(400, `fix factory.yaml first (Settings): ${doc.problems.join('; ')}`)
 }
 
-function addApproval(taskId: number, gate: Gate, decision: Decision, comment?: string) {
-  db.run('INSERT INTO approvals (task_id, gate, decision, comment, at) VALUES (?, ?, ?, ?, ?)', taskId, gate, decision, comment?.trim() || null, db.now())
+function addApproval(taskId: number, gate: Gate, decision: Decision, comment?: string, messageId?: number) {
+  db.run('INSERT INTO approvals (task_id, gate, decision, comment, at, message_id) VALUES (?, ?, ?, ?, ?, ?)',
+    taskId, gate, decision, comment?.trim() || null, db.now(), messageId ?? null)
 }
 
+interface SpecRow { goal: string; criteria: string; touch_map: string; updated_at: string; original: string | null }
+
 function spec(taskId: number): TaskSpec | undefined {
-  const r = db.get<{ goal: string; criteria: string; touch_map: string; updated_at: string }>('SELECT * FROM specs WHERE task_id = ?', taskId)
+  const r = db.get<SpecRow>('SELECT * FROM specs WHERE task_id = ?', taskId)
   return r ? { goal: r.goal, criteria: JSON.parse(r.criteria), touchMap: JSON.parse(r.touch_map), updatedAt: r.updated_at } : undefined
 }
+
+/** The spec as the agent wrote it, before the human edited it. */
+function originalSpec(taskId: number): TaskSpec | undefined {
+  const r = db.get<SpecRow>('SELECT * FROM specs WHERE task_id = ?', taskId)
+  return r?.original ? JSON.parse(r.original) : undefined
+}
+
+function saveSpec(taskId: number, s: Omit<TaskSpec, 'updatedAt'>, original?: Omit<TaskSpec, 'updatedAt'>) {
+  const at = db.now()
+  db.run(`INSERT INTO specs (task_id, goal, criteria, touch_map, updated_at, original) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(task_id) DO UPDATE SET goal = excluded.goal, criteria = excluded.criteria, touch_map = excluded.touch_map,
+      updated_at = excluded.updated_at, original = COALESCE(excluded.original, original)`,
+  taskId, s.goal, JSON.stringify(s.criteria), JSON.stringify(s.touchMap), at, original ? JSON.stringify({ ...original, updatedAt: at }) : null)
+}
+
+/** Paths the human locked ("Don't touch"): files or globs. */
+function lockedPaths(taskId: number): string[] {
+  return (spec(taskId)?.touchMap ?? []).filter((t) => t.locked).map((t) => t.path)
+}
+const isLocked = (path: string, locks: string[]) => locks.some((g) => g === path || matchesGlob(path, g))
 
 function specText(taskId: number): string | undefined {
   const s = spec(taskId)
   if (!s) return undefined
+  const touch = s.touchMap.filter((t) => !t.locked)
+  const locks = s.touchMap.filter((t) => t.locked)
   return `Task: ${taskRow(taskId).title}
 Spec (approved by the human):
 Goal: ${s.goal}
 Acceptance criteria:
 ${s.criteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}
 Touch map:
-${s.touchMap.map((t) => `- ${t.path} (${t.class}): ${t.why}`).join('\n')}`
+${touch.map((t) => `- ${t.path} (${t.class}): ${t.why}`).join('\n')}${locks.length ? `
+Locked by the human, do not change (files or globs): ${locks.map((t) => t.path).join(', ')}` : ''}`
 }
 
 // ---------------------------------------------------------------- read API
@@ -149,19 +177,47 @@ export function list(repoId?: number): Task[] {
   return rows.map(toTask)
 }
 
-export function detail(id: number): TaskDetail {
+export async function detail(id: number): Promise<TaskDetail> {
   const r = taskRow(id)
   const t = toTask(r)
-  const approvals = db.all<{ gate: Gate; decision: Decision; comment: string | null; at: string }>(
-    'SELECT gate, decision, comment, at FROM approvals WHERE task_id = ? ORDER BY id', id,
-  ).map((a): Approval => ({ gate: a.gate, decision: a.decision, comment: a.comment ?? undefined, at: a.at }))
+  const repo = repos.byId(r.repo_id)
+  // Approvals that came from a typed message show as that message in the timeline, with what it did.
+  const approvals = db.all<{ gate: Gate; decision: Decision; comment: string | null; at: string; message_id: number | null }>(
+    'SELECT gate, decision, comment, at, message_id FROM approvals WHERE task_id = ? ORDER BY id', id,
+  ).map((a): Approval & { messageId?: number } => ({ gate: a.gate, decision: a.decision, comment: a.comment ?? undefined, at: a.at, messageId: a.message_id ?? undefined }))
   const v = db.get<{ report: string }>('SELECT report FROM verify_reports WHERE task_id = ?', id)
+  const cfg = await repos.config(repo.path).catch(() => undefined)
   return {
-    ...t, repo: repos.byId(r.repo_id), spec: spec(id), approvals,
+    ...t, repo, spec: spec(id), originalSpec: originalSpec(id), approvals,
     runs: db.all<RunRow>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC', id).map(toRun),
     verify: v ? (JSON.parse(v.report) as VerifyReport) : undefined,
     feedback: JSON.parse(r.feedback),
+    messages: db.all<{ id: number; text: string; effect: MessageEffect; at: string }>('SELECT id, text, effect, at FROM task_messages WHERE task_id = ? ORDER BY id', id),
+    children: db.all<{ id: number; title: string; state: TaskState }>('SELECT id, title, state FROM tasks WHERE parent_id = ? ORDER BY id', id),
+    previewable: !!cfg?.preview.command,
   }
+}
+
+/** What the agents said along the way (text, errors, locked-path reverts), for the task's timeline. */
+export function notes(id: number, after = 0): RunEvent[] {
+  taskRow(id)
+  return db.all<{ id: number; run_id: number; at: string; kind: RunEvent['kind']; text: string }>(
+    `SELECT e.* FROM run_events e JOIN runs r ON r.id = e.run_id
+     WHERE r.task_id = ? AND e.id > ? AND e.kind IN ('text', 'error', 'locked') ORDER BY e.id LIMIT 2000`, id, after,
+  ).map((e) => ({ id: e.id, runId: e.run_id, at: e.at, kind: e.kind, text: e.text }))
+}
+
+/** Files changed in the task's worktree so far, committed or not, with their class and lock. */
+export async function changes(id: number): Promise<TaskChange[]> {
+  const r = taskRow(id)
+  if (!r.worktree || !existsSync(r.worktree)) return []
+  const cfg = await repos.config(repos.byId(r.repo_id).path)
+  const s = spec(id)
+  const locks = lockedPaths(id)
+  const human = new Map((s?.touchMap ?? []).filter((t) => t.classSource === 'human').map((t) => [t.path, t.class]))
+  return (await git.worktreeChanges(r.worktree, r.base)).map((c) => ({
+    ...c, class: human.get(c.path) ?? classify(c.path, cfg).class, locked: isLocked(c.path, locks),
+  }))
 }
 
 export function runEvents(runId: number, after = 0): RunEvent[] {
@@ -178,13 +234,13 @@ function expect(id: number, states: TaskState[]): TaskRow {
   return r
 }
 
-export async function create(input: { repoId: number; title: string; body?: string; base?: string; start?: boolean }): Promise<Task> {
+export async function create(input: { repoId: number; title: string; body?: string; base?: string; start?: boolean; parentId?: number }): Promise<Task> {
   if (typeof input.title !== 'string' || !input.title.trim()) throw new HttpError(400, 'title is required')
   const repo = repos.byId(Number(input.repoId))
   const base = input.base?.trim() || repo.defaultBranch
   if (!(await git.tryResolve(repo.path, base))) throw new HttpError(400, `unknown base branch: ${base}`)
-  const id = db.run('INSERT INTO tasks (repo_id, title, body, state, base, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    repo.id, input.title.trim(), (input.body ?? '').trim(), 'backlog', base, db.now(), db.now())
+  const id = db.run('INSERT INTO tasks (repo_id, title, body, state, base, created_at, updated_at, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    repo.id, input.title.trim().slice(0, 200), (input.body ?? '').trim(), 'backlog', base, db.now(), db.now(), input.parentId ?? null)
   emit({ type: 'task', taskId: id })
   if (input.start) await start(id)
   return toTask(taskRow(id))
@@ -198,21 +254,180 @@ export async function start(id: number): Promise<Task> {
   return toTask(taskRow(id))
 }
 
-export function specDecision(id: number, decision: Decision, comment?: string): Promise<Task> {
-  return exclusive(id, async () => {
-    expect(id, ['awaiting_spec_approval'])
-    if (decision !== 'approved' && decision !== 'changes_requested') throw new HttpError(400, 'decision must be approved or changes_requested')
-    if (decision === 'changes_requested' && !comment?.trim()) throw new HttpError(400, 'say what to change')
-    addApproval(id, 'spec_approval', decision, comment)
-    if (decision === 'approved') {
-      await beginImplement(id)
-    } else {
-      addFeedback(id, `Spec change requested: ${comment!.trim()}`)
-      setState(id, 'speccing')
-      await startRun(id, 'spec')
+/**
+ * The spec gate. `edited` is the spec as the human changed it on the page (goal, criteria, classes, locks);
+ * it is saved first, so the build (or the next spec draft) starts from the human's version.
+ */
+export function specDecision(id: number, decision: Decision, comment?: string, edited?: unknown): Promise<Task> {
+  return exclusive(id, () => specDecisionNow(id, decision, comment, edited))
+}
+async function specDecisionNow(id: number, decision: Decision, comment?: string, edited?: unknown, messageId?: number): Promise<Task> {
+  const r = expect(id, ['awaiting_spec_approval'])
+  if (decision !== 'approved' && decision !== 'changes_requested') throw new HttpError(400, 'decision must be approved or changes_requested')
+  if (decision === 'changes_requested' && !comment?.trim()) throw new HttpError(400, 'say what to change')
+  if (edited !== undefined && edited !== null) {
+    const cfg = await repos.config(repos.byId(r.repo_id).path)
+    saveSpec(id, validateSpec(edited, cfg))
+  }
+  addApproval(id, 'spec_approval', decision, comment, messageId)
+  if (decision === 'approved') {
+    await beginImplement(id)
+  } else {
+    addFeedback(id, `Spec change requested: ${comment!.trim()}`)
+    setState(id, 'speccing')
+    await startRun(id, 'spec')
+  }
+  return toTask(taskRow(id))
+}
+
+/** A spec edited by the human, checked at the boundary. Classes that differ from the rules count as the human's. */
+export function validateSpec(raw: unknown, cfg: FactoryConfig): Omit<TaskSpec, 'updatedAt'> {
+  const bad = (m: string) => new HttpError(400, `spec: ${m}`)
+  if (!raw || typeof raw !== 'object') throw bad('expected an object')
+  const x = raw as Record<string, unknown>
+  if (typeof x.goal !== 'string' || !x.goal.trim()) throw bad('the goal is empty')
+  if (!Array.isArray(x.criteria) || x.criteria.length > 50 || !x.criteria.every((c) => typeof c === 'string')) throw bad('criteria must be a list of texts')
+  if (!Array.isArray(x.touchMap) || x.touchMap.length > 200) throw bad('touchMap must be a list')
+  const seen = new Set<string>()
+  const touchMap = x.touchMap.map((raw): TouchItem => {
+    const t = (raw ?? {}) as Record<string, unknown>
+    const path = typeof t.path === 'string' ? t.path.trim().replace(/^\.?\//, '') : ''
+    if (!path || path.startsWith('/') || path.split('/').includes('..')) throw bad(`bad path: ${JSON.stringify(t.path)}`)
+    if (seen.has(path)) throw bad(`${path} is listed twice`)
+    seen.add(path)
+    const cls = t.class === 'important' || t.class === 'boring' ? (t.class as FileClass) : classify(path, cfg).class
+    return {
+      path, why: typeof t.why === 'string' ? t.why.slice(0, 500) : '', class: cls,
+      classSource: cls === classify(path, cfg).class ? 'rule' : 'human', locked: t.locked === true || undefined,
     }
-    return toTask(taskRow(id))
   })
+  return { goal: x.goal.trim().slice(0, 4000), criteria: x.criteria.map((c) => (c as string).trim()).filter(Boolean).map((c) => c.slice(0, 1000)), touchMap }
+}
+
+// ---------------------------------------------------------------- messages (the task as a conversation)
+
+/**
+ * The human typed on the task. What it does depends on where the task is: it steers the running stage,
+ * asks for a new spec, answers the agent's question, sends the code back, or restarts a failed task.
+ */
+export function message(id: number, text: string, editedSpec?: unknown): Promise<TaskMessage> {
+  return exclusive(id, () => messageNow(id, text, editedSpec))
+}
+/** `editedSpec`: at the spec gate, the human's edits so far go into the request for a new draft. */
+async function messageNow(id: number, text: string, editedSpec?: unknown): Promise<TaskMessage> {
+  if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'type a message')
+  const body = text.trim().slice(0, 8000)
+  const r = taskRow(id)
+  const EFFECT: Partial<Record<TaskState, MessageEffect>> = {
+    speccing: 'steer', implementing: 'steer', verifying: 'code_changes', awaiting_spec_approval: 'spec_changes',
+    blocked: 'answer', awaiting_review: 'code_changes', ready_to_merge: 'code_changes', failed: 'retry',
+  }
+  const effect = EFFECT[r.state]
+  if (!effect) throw new HttpError(409, r.state === 'done' ? 'this task is merged: start a follow-up instead' : 'start the task first')
+  if (effect === 'retry') await assertConfigOk(repos.byId(r.repo_id).path)
+  const msgId = db.run('INSERT INTO task_messages (task_id, text, effect, at) VALUES (?, ?, ?, ?)', id, body, effect, db.now())
+  try {
+    if (r.state === 'speccing' || r.state === 'implementing') await steer(id, body)
+    else if (r.state === 'awaiting_spec_approval') await specDecisionNow(id, 'changes_requested', body, editedSpec, msgId)
+    else if (r.state === 'blocked') await answerNow(id, body)
+    else if (r.state === 'failed') {
+      addFeedback(id, `The human says: ${body}`)
+      await retryNow(id)
+    } else await codeChanges(id, body, msgId)
+  } catch (e) {
+    db.run('DELETE FROM task_messages WHERE id = ?', msgId)
+    throw e
+  }
+  emit({ type: 'task', taskId: id })
+  return db.get<TaskMessage>('SELECT id, text, effect, at FROM task_messages WHERE id = ?', msgId)!
+}
+
+/** Runs interrupted by a message: they resume their own session with the message as feedback. */
+const steering = new Set<number>()
+
+async function steer(id: number, text: string) {
+  addFeedback(id, `The human sent you a message while you were working:\n${text}`)
+  const run = db.get<RunRow>("SELECT * FROM runs WHERE task_id = ? AND status IN ('queued', 'running', 'waiting_limit') ORDER BY id DESC LIMIT 1", id)
+  if (!run) {
+    // Between two stages: run the stage again with the message.
+    const t = taskRow(id)
+    await startRun(id, t.state === 'speccing' ? 'spec' : 'implement', { resume: lastSession(id, t.state === 'speccing' ? 'spec' : 'implement') })
+    return
+  }
+  // A queued or paused run gets the message when it starts. A running one is stopped and resumed with it.
+  if (run.status === 'running' && aborts.has(run.id)) {
+    steering.add(run.id)
+    log(run.id, 'status', 'Stopped by your message; continuing with it')
+    aborts.get(run.id)!.abort()
+  }
+}
+
+/** Send the code back to the agent (from a message, or Request changes on the review). */
+async function codeChanges(id: number, text: string, messageId?: number, fromReview = false) {
+  const r = taskRow(id)
+  if (fromReview) {
+    // review.decide records the approval and marks the fixes sent once this worked.
+    const fixes = review.openComments(r.review_key!)
+    if (fixes.length) text = `${text}${text ? '\n' : ''}Fixes asked for on the review:\n${fixes.join('\n')}`
+  } else if (r.state === 'verifying') {
+    // The checks are for code the human already wants changed: stop them.
+    for (const run of db.all<RunRow>("SELECT * FROM runs WHERE task_id = ? AND stage = 'verify' AND status IN ('queued', 'running', 'waiting_limit')", id)) {
+      patchRun(run.id, { status: 'cancelled', finished_at: db.now(), error: 'stopped: the human asked for changes' })
+      aborts.get(run.id)?.abort()
+    }
+  } else {
+    if (r.review_key) {
+      const fixes = review.openComments(r.review_key)
+      if (fixes.length) text = `${text}\nFixes asked for on the review:\n${fixes.join('\n')}`
+    }
+    db.run('INSERT INTO approvals (task_id, review_key, gate, decision, comment, at, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      id, r.review_key, 'code_review', 'changes_requested', text, db.now(), messageId ?? null)
+    if (r.review_key) db.run("UPDATE review_comments SET status = 'sent' WHERE review_key = ? AND status = 'open'", r.review_key)
+  }
+  addFeedback(id, `The human wants changes:\n${text}`)
+  setState(id, 'implementing', { attempts: 0 })
+  await startRun(id, 'implement', { resume: lastSession(id, 'implement'), note: CHANGES })
+}
+
+/** The newest session of a stage, so a new run can continue the agent's own conversation. */
+function lastSession(id: number, stage: RunStage): string | undefined {
+  return db.get<{ session_id: string }>('SELECT session_id FROM runs WHERE task_id = ? AND stage = ? AND session_id IS NOT NULL ORDER BY id DESC LIMIT 1', id, stage)?.session_id
+}
+
+/** Unlock a path ("Don't touch" off). If the agent is working or waiting on it, tell it. */
+export function unlock(id: number, path: string): Promise<TaskDetail> {
+  return exclusive(id, async () => {
+    const s = spec(id)
+    const item = s?.touchMap.find((t) => t.path === path && t.locked)
+    if (!s || !item) throw new HttpError(404, `${path} is not locked`)
+    item.locked = undefined
+    saveSpec(id, s)
+    const state = taskRow(id).state
+    if (state === 'implementing' || state === 'blocked') await messageNow(id, `You may change ${path} now: the human unlocked it.`)
+    emit({ type: 'task', taskId: id })
+    return detail(id)
+  })
+}
+
+/** A merged task's follow-up: a new task that starts from this one's context and the review's leftovers. */
+export async function followUp(id: number, input: { text?: string; picks?: number[]; start?: boolean }): Promise<Task> {
+  const p = expect(id, ['done'])
+  const text = typeof input.text === 'string' ? input.text.trim() : ''
+  const v = db.get<{ report: string }>('SELECT report FROM verify_reports WHERE task_id = ?', id)
+  const issues = v ? ((JSON.parse(v.report) as VerifyReport).ai?.issues ?? []) : []
+  const picked = (Array.isArray(input.picks) ? input.picks : []).map((i) => issues[Number(i)]).filter(Boolean)
+  if (!text && !picked.length) throw new HttpError(400, 'say what to do next, or pick a leftover note')
+  const firstLine = text.split('\n')[0]
+  const title = firstLine
+    ? (firstLine.length > 100 ? `${firstLine.slice(0, 97).replace(/\s+\S*$/, '')}…` : firstLine)
+    : picked.length === 1 ? picked[0].text.slice(0, 100) : `Fix ${picked.length} notes from #${id}`
+  const s = spec(id)
+  const body = [
+    text && text !== title ? text : '',
+    picked.length ? `Leftover notes from the AI review of #${id}:\n${picked.map((i) => `- ${i.file}${i.line ? `:${i.line}` : ''}: ${i.text}`).join('\n')}` : '',
+    `Follow-up to #${id} "${p.title}" (merged).${s ? ` Its goal was: ${s.goal}` : ''}`,
+  ].filter(Boolean).join('\n\n')
+  return create({ repoId: p.repo_id, title, body, start: input.start !== false, parentId: id })
 }
 
 export function answer(id: number, text: string): Promise<Task> {
@@ -274,6 +489,7 @@ async function mergeNow(id: number, input: { force?: boolean }): Promise<Task> {
 
 async function finish(id: number) {
   const r = taskRow(id)
+  await preview.stopTask(id)
   if (r.worktree) await git.removeWorktree(repos.byId(r.repo_id).path, r.worktree)
   setState(id, 'done', { worktree: null, limit_until: null })
   notify('Merged', `#${id} ${r.title}`, id)
@@ -286,6 +502,7 @@ export async function remove(id: number) {
     patchRun(run.id, { status: 'cancelled', finished_at: db.now() })
   }
   const repoPath = repos.byId(r.repo_id).path
+  await preview.stopTask(id)
   if (r.worktree) await git.removeWorktree(repoPath, r.worktree)
   // The task's branch goes too, unless its work was merged (then it's history worth keeping).
   if (r.branch && r.state !== 'done') await git.deleteBranch(repoPath, r.branch)
@@ -295,6 +512,8 @@ export async function remove(id: number) {
     db.run('DELETE FROM specs WHERE task_id = ?', id)
     db.run('DELETE FROM verify_reports WHERE task_id = ?', id)
     db.run('DELETE FROM approvals WHERE task_id = ?', id)
+    db.run('DELETE FROM task_messages WHERE task_id = ?', id)
+    db.run('UPDATE tasks SET parent_id = NULL WHERE parent_id = ?', id)
     db.run('DELETE FROM tasks WHERE id = ?', id)
   })
   emit({ type: 'task', taskId: id })
@@ -312,9 +531,7 @@ review.setDecisionHandler((taskId, reviewKey, decision, comment) => exclusive(ta
     ? db.all<{ file: string; symbol: string; messages: string }>('SELECT file, symbol, messages FROM ask_threads WHERE review_key = ?', r.review_key)
       .map((t) => `- ${t.symbol} in ${t.file}: ${JSON.parse(t.messages)[0]?.text ?? ''}`)
     : []
-  addFeedback(taskId, `Code review: changes requested.${comment?.trim() ? `\n${comment.trim()}` : ''}${notes.length ? `\nReviewer questions while reviewing:\n${notes.join('\n')}` : ''}`)
-  setState(taskId, 'implementing')
-  await startRun(taskId, 'implement')
+  await codeChanges(taskId, `${comment?.trim() ?? ''}${notes.length ? `${comment?.trim() ? '\n' : ''}Questions the reviewer asked while reviewing (context):\n${notes.join('\n')}` : ''}`, undefined, true)
 }))
 
 async function openPullRequest(id: number) {
@@ -366,15 +583,30 @@ function providerFor(cfg: FactoryConfig, stage: RunStage): ProviderName {
   return stage === 'spec' ? cfg.agents.spec : stage === 'implement' ? cfg.agents.implement : cfg.agents.review
 }
 
-async function startRun(taskId: number, stage: RunStage, opts: { agent?: ProviderName } = {}) {
+/**
+ * Queue a stage run. `resume` continues an earlier session of the same agent (the agent keeps its memory
+ * of the task); `note` tells it why it is resumed.
+ */
+async function startRun(taskId: number, stage: RunStage, opts: { agent?: ProviderName; resume?: string; note?: string } = {}) {
   const t = taskRow(taskId)
   const cfg = await repos.config(repos.byId(t.repo_id).path)
-  const agent = opts.agent ?? (await chooseAgent(cfg, providerFor(cfg, stage)))
+  const preferred = providerFor(cfg, stage)
+  const agent = opts.agent ?? (await chooseAgent(cfg, preferred))
+  // A session only resumes on the agent that made it.
+  const resume = agent === preferred && opts.resume && lastAgentOf(opts.resume) === agent ? opts.resume : null
   const runId = db.run('INSERT INTO runs (task_id, stage, agent, status, session_id, attempt, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    taskId, stage, agent, 'queued', null, 0, db.now())
+    taskId, stage, agent, 'queued', resume, 0, db.now())
+  if (resume && opts.note) resumeNotes.set(runId, opts.note)
   emit({ type: 'run', taskId, runId })
   enqueue(runId)
 }
+
+function lastAgentOf(session: string): ProviderName | undefined {
+  return db.get<{ agent: ProviderName }>('SELECT agent FROM runs WHERE session_id = ? ORDER BY id DESC LIMIT 1', session)?.agent
+}
+
+/** Why a resumed run is resumed, when it isn't a limit pause or a message (in memory; a restart falls back to CONTINUE). */
+const resumeNotes = new Map<number, string>()
 
 /** While a provider is paused for its limit, on_limit: switch_agent sends new stages to the other one. */
 async function chooseAgent(cfg: FactoryConfig, preferred: ProviderName): Promise<ProviderName> {
@@ -424,10 +656,12 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
   try {
     if (r.stage === 'verify') return await executeVerify(runId, cfg, abort.signal)
     const req = await buildRequest(r, t, repo.path, cfg)
+    const note = resumeNotes.get(runId) ?? CONTINUE
+    resumeNotes.delete(runId)
     const result = await providers[r.agent].run<any>({
       ...req,
       resume: r.session_id ?? undefined,
-      prompt: resuming ? `${CONTINUE}\n\n${req.prompt}` : req.prompt,
+      prompt: resuming ? `${note}\n\n${req.prompt}` : req.prompt,
       persist: true,
       apiKey: opts.apiKey ? env.anthropicApiKey : undefined,
       signal: abort.signal,
@@ -436,6 +670,13 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
     })
     if (opts.apiKey) usage.addApiSpend(result.costUsd)
     else usage.succeeded(r.agent)
+    if (steering.delete(runId)) {
+      // A message arrived just as the agent finished: it continues with the message instead of moving on.
+      patchRun(runId, { status: 'queued', tokens: r.tokens + result.tokens, cost_usd: r.cost_usd + result.costUsd, session_id: result.sessionId })
+      resumeNotes.set(runId, STEERED)
+      enqueue(runId)
+      return
+    }
     patchRun(runId, { status: 'done', tokens: r.tokens + result.tokens, cost_usd: r.cost_usd + result.costUsd, session_id: result.sessionId, finished_at: db.now() })
     dropFeedback(t.id, usedFeedback.get(runId) ?? 0)
     usedFeedback.delete(runId)
@@ -444,6 +685,13 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
     else await afterImplement(t.id, runId, result.data, result.text)
   } catch (e) {
     if (runRow(runId).status === 'cancelled') return
+    if (steering.delete(runId)) {
+      // Stopped by a message: resume the same session with the message as feedback.
+      patchRun(runId, { status: 'queued' })
+      resumeNotes.set(runId, STEERED)
+      enqueue(runId)
+      return
+    }
     if (e instanceof LimitError) return onLimit(runId, e, cfg, opts)
     await onError(runId, e as Error, cfg)
   } finally {
@@ -452,6 +700,8 @@ async function execute(runId: number, cfg: FactoryConfig, opts: { apiKey?: boole
 }
 
 const CONTINUE = 'You were paused by a usage limit and are now resumed. Continue where you stopped; do not redo finished work. When done, give the final answer in the required format.'
+const STEERED = 'The human stopped you to send a message; it is the last item under "Feedback to address" below and it takes priority. Continue from where you stopped with it in mind; do not redo finished work. When done, give the final answer in the required format.'
+const CHANGES = 'The human looked at your work and wants changes (see "Feedback to address" below). The worktree still has your previous work, committed. Make the changes there. When done, give the final answer in the required format.'
 
 async function buildRequest(r: RunRow, t: TaskRow, repoPath: string, cfg: FactoryConfig): Promise<AgentRequest> {
   const feedback = peekFeedback(t.id)
@@ -475,7 +725,7 @@ Write the spec:
   const wt = await ensureWorktree(t, repoPath, cfg)
   return {
     cwd: wt, tools: 'edit', schema: IMPLEMENT_SCHEMA,
-    system: 'You implement an approved spec in a git worktree on its own branch. Stay inside the worktree. Do not commit, push or switch branches: Factory commits your changes. If something blocks you that only the human can decide, stop and ask one clear question.',
+    system: 'You implement an approved spec in a git worktree on its own branch. Stay inside the worktree. Do not commit, push or switch branches: Factory commits your changes. Never change paths the spec lists as locked by the human; Factory reverts such changes. If something blocks you that only the human can decide, stop and ask one clear question.',
     prompt: `${specText(t.id) ?? `Task: ${t.title}\n${t.body}`}${fb}
 
 Implement it. Run the project's tests if there are any.${cfg.verify.commands.length ? ` Factory will run these checks afterwards: ${cfg.verify.commands.join('; ')}.` : ''}
@@ -529,11 +779,21 @@ const REVIEW_SCHEMA = {
 async function afterSpec(id: number, data: any, cfg: FactoryConfig) {
   // Validate at the boundary: the agent's answer.
   if (!data || typeof data.goal !== 'string' || !Array.isArray(data.criteria) || !Array.isArray(data.touchMap)) throw new Error('spec agent returned an invalid spec')
-  const touchMap = data.touchMap
+  const touchMap: TouchItem[] = data.touchMap
     .filter((x: any) => x && typeof x.path === 'string')
-    .map((x: any) => ({ path: x.path.replace(/^\.?\//, ''), why: String(x.why ?? ''), class: classify(x.path.replace(/^\.?\//, ''), cfg).class }))
-  db.run('INSERT OR REPLACE INTO specs (task_id, goal, criteria, touch_map, updated_at) VALUES (?, ?, ?, ?, ?)',
-    id, data.goal, JSON.stringify(data.criteria.map(String)), JSON.stringify(touchMap), db.now())
+    .map((x: any) => ({ path: x.path.replace(/^\.?\//, ''), why: String(x.why ?? ''), class: classify(x.path.replace(/^\.?\//, ''), cfg).class, classSource: 'rule' as const }))
+  const fresh = { goal: String(data.goal), criteria: data.criteria.map(String), touchMap: touchMap.map((t) => ({ ...t })) }
+  // A new draft keeps what the human decided on the previous one: their classes and their locks.
+  for (const old of spec(id)?.touchMap ?? []) {
+    const now = touchMap.find((t) => t.path === old.path)
+    if (now && old.classSource === 'human') Object.assign(now, { class: old.class, classSource: 'human' })
+    if (old.locked) {
+      if (now) now.locked = true
+      else touchMap.push({ ...old })
+    }
+  }
+  db.run('DELETE FROM specs WHERE task_id = ?', id)
+  saveSpec(id, { goal: fresh.goal, criteria: fresh.criteria, touchMap }, fresh)
   if (cfg.gates.spec_approval) {
     setState(id, 'awaiting_spec_approval')
     notify('Spec ready for approval', `#${id} ${taskRow(id).title}`, id)
@@ -554,6 +814,28 @@ async function afterImplement(id: number, runId: number, data: any, text: string
   }
   const repo = repos.byId(t.repo_id)
   if (data?.summary) log(runId, 'text', String(data.summary))
+
+  // "Don't touch": changes to locked paths are reverted and the agent is told to do without them.
+  const locks = lockedPaths(id)
+  if (locks.length) {
+    const hits = (await git.worktreeChanges(t.worktree!, t.base)).map((c) => c.path).filter((p) => isLocked(p, locks))
+    if (hits.length) {
+      await git.restorePaths(t.worktree!, t.base, hits)
+      log(runId, 'locked', hits.join('\n'))
+      const cfg = await repos.config(repo.path)
+      const attempts = t.attempts + 1
+      if (attempts > cfg.limits.max_retries) {
+        setState(id, 'failed', { attempts, error: `The agent kept changing locked paths (${hits.join(', ')}). Unlock them on the spec, or retry with a hint.` })
+        notify('Task failed', `#${id} ${t.title}: kept changing locked paths`, id)
+        return
+      }
+      addFeedback(id, `You changed paths the human locked ("Don't touch"): ${hits.join(', ')}. Factory reverted those changes. Do the task without changing them. If that is impossible, stop and ask the human (status "question").`)
+      patchTask(id, { attempts })
+      await startRun(id, 'implement', { resume: runRow(runId).session_id ?? undefined, note: CHANGES })
+      return
+    }
+  }
+
   const sha = await git.commitAll(t.worktree!, `${t.title}\n\n${data?.summary ?? text.slice(0, 500)}\n\nFactory task #${id}`)
   if (sha) log(runId, 'status', `Committed ${sha.slice(0, 10)}`)
   const head = await git.resolveSha(t.worktree!, 'HEAD')
@@ -610,6 +892,7 @@ async function executeVerify(runId: number, cfg: FactoryConfig, signal: AbortSig
   for (const c of cfg.verify.commands) {
     log(runId, 'tool', `$ ${c}`)
     const res = await sh(c, wt, signal)
+    if (signal.aborted) throw new Error('cancelled')
     log(runId, res.ok ? 'text' : 'error', `${res.ok ? 'passed' : `failed (exit ${res.exitCode})`}: ${c}`)
     commands.push(res)
     if (!res.ok) break
@@ -629,6 +912,7 @@ Review this diff against the spec. pass = true unless there is a blocker: a bug,
 Diff:
 ${diff.slice(0, 120_000)}`,
     })
+    if (signal.aborted) throw new Error('cancelled')
     usage.succeeded(r.agent)
     const d = res.data
     if (!d || typeof d.pass !== 'boolean') throw new Error('review agent returned an invalid review')
@@ -658,6 +942,10 @@ ${diff.slice(0, 120_000)}`,
   }
   const repo = repos.byId(t.repo_id)
   const rv = await review.openReview({ repo: repo.path, base: t.base, head: t.branch!, taskId: t.id })
+  // Classes the human picked on the spec win in the review too.
+  for (const item of spec(t.id)?.touchMap ?? []) {
+    if (item.classSource === 'human' && rv.files.some((f) => f.path === item.path)) await review.setFile(rv.key, { path: item.path, override: item.class })
+  }
   setState(t.id, 'awaiting_review', { review_key: rv.key, attempts: 0 })
   if (cfg.gates.code_review === 'off') {
     try {

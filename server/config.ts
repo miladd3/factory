@@ -43,6 +43,11 @@ verify:
 git:
   host: github
   branch_prefix: factory/
+
+# Try a task's change in the browser: run from its worktree, with PORT set to a free port.
+# preview:
+#   command: npm run dev -- --port $PORT --host 0.0.0.0
+#   path: /
 `
 
 const PROVIDERS = ['claude', 'codex'] as const
@@ -67,6 +72,7 @@ function defaults(): FactoryConfig {
     gates: { spec_approval: true, code_review: 'important_only', merge: 'human' },
     verify: { commands: [] },
     git: { host: 'github', branch_prefix: 'factory/' },
+    preview: { command: null, path: '/' },
   }
 }
 
@@ -163,6 +169,21 @@ export function validate(raw: unknown): { config: FactoryConfig; problems: strin
   if (gi.branch_prefix !== undefined) {
     if (typeof gi.branch_prefix === 'string' && /^[\w./-]*$/.test(gi.branch_prefix)) cfg.git.branch_prefix = gi.branch_prefix
     else problems.push('git.branch_prefix: letters, digits, "/", ".", "-" and "_" only')
+  }
+
+  const pv = r.preview
+  if (pv !== undefined && pv !== null) {
+    if (typeof pv !== 'object' || Array.isArray(pv)) problems.push('preview: expected a mapping with command and path')
+    else {
+      if (pv.command !== undefined && pv.command !== null) {
+        if (typeof pv.command === 'string' && pv.command.trim()) cfg.preview.command = pv.command.trim()
+        else problems.push('preview.command: expected a shell command')
+      }
+      if (pv.path !== undefined) {
+        if (typeof pv.path === 'string' && pv.path.startsWith('/')) cfg.preview.path = pv.path
+        else problems.push('preview.path: expected a path starting with /')
+      }
+    }
   }
   return { config: cfg, problems }
 }

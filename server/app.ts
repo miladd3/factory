@@ -7,6 +7,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as review from './review.ts'
 import * as repos from './repos.ts'
 import * as pipeline from './pipeline.ts'
+import * as preview from './preview.ts'
 import * as usage from './usage.ts'
 import * as queue from './queue.ts'
 import { providers } from './agents/index.ts'
@@ -61,6 +62,9 @@ route('GET', '/api/reviews/:key/threads', (p) => review.listThreads(p.key))
 route('POST', '/api/reviews/:key/ask', (p, _, b) => review.ask(p.key, b))
 route('GET', '/api/reviews/:key/flows', (p) => review.listFlows(p.key))
 route('POST', '/api/reviews/:key/flows', (p, _, b) => review.flow(p.key, b.question))
+route('GET', '/api/reviews/:key/comments', (p) => review.listComments(p.key))
+route('POST', '/api/reviews/:key/comments', (p, _, b) => review.addComment(p.key, b))
+route('DELETE', '/api/reviews/:key/comments/:id', (p) => (review.deleteComment(p.key, int(p.id)), { ok: true }))
 
 // repos and factory.yaml
 route('GET', '/api/repos', () => repos.list())
@@ -76,7 +80,25 @@ route('POST', '/api/tasks', (_, __, b) => pipeline.create(b))
 route('GET', '/api/tasks/:id', (p) => pipeline.detail(int(p.id)))
 route('DELETE', '/api/tasks/:id', async (p) => (await pipeline.remove(int(p.id)), { ok: true }))
 route('POST', '/api/tasks/:id/start', (p) => pipeline.start(int(p.id)))
-route('POST', '/api/tasks/:id/spec', (p, _, b) => pipeline.specDecision(int(p.id), b.decision, b.comment))
+route('POST', '/api/tasks/:id/spec', (p, _, b) => pipeline.specDecision(int(p.id), b.decision, b.comment, b.spec))
+route('POST', '/api/tasks/:id/messages', (p, _, b) => pipeline.message(int(p.id), b.text, b.spec))
+route('POST', '/api/tasks/:id/unlock', (p, _, b) => pipeline.unlock(int(p.id), b.path))
+route('POST', '/api/tasks/:id/follow-up', (p, _, b) => pipeline.followUp(int(p.id), b))
+route('GET', '/api/tasks/:id/notes', (p, q) => pipeline.notes(int(p.id), Number(q.get('after') ?? 0)))
+route('GET', '/api/tasks/:id/changes', (p) => pipeline.changes(int(p.id)))
+route('GET', '/api/tasks/:id/preview', async (p) => preview.list((await pipeline.detail(int(p.id))).id))
+route('POST', '/api/tasks/:id/preview', async (p, _, b) => {
+  const t = await pipeline.detail(int(p.id))
+  if (t.state === 'done') throw new HttpError(409, 'this task is merged: its worktree is gone')
+  await preview.start(t, b.target ?? 'task')
+  return preview.list(t.id)
+})
+route('DELETE', '/api/tasks/:id/preview', async (p, q) => {
+  const target = q.get('target')
+  if (target === 'task' || target === 'base') await preview.stop(int(p.id), target)
+  else await preview.stopTask(int(p.id))
+  return preview.list(int(p.id))
+})
 route('POST', '/api/tasks/:id/answer', (p, _, b) => pipeline.answer(int(p.id), b.answer))
 route('POST', '/api/tasks/:id/retry', (p) => pipeline.retry(int(p.id)))
 route('POST', '/api/tasks/:id/merge', (p, _, b) => pipeline.merge(int(p.id), b))

@@ -3,7 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import BaseButton from './BaseButton.vue'
 import type { Decision, Review } from '@shared/types'
 
-const props = defineProps<{ review: Review; reviewedCount: number; requiredCount: number; canApprove: boolean; waitingForAi?: boolean; error?: string | null }>()
+const props = defineProps<{ review: Review; reviewedCount: number; requiredCount: number; canApprove: boolean; waitingForAi?: boolean; error?: string | null; openFixes?: number; previewable?: boolean }>()
 const emit = defineEmits<{ decide: [decision: Decision, comment?: string]; retry: [] }>()
 
 const expanded = ref(false)
@@ -73,11 +73,12 @@ function sendChanges() {
         class="review-header-decision"
         :class="`review-header-decision--${review.approval.decision}`"
       >{{ review.approval.decision === 'approved' ? 'Approved' : 'Changes requested' }}</span>
-      <BaseButton variant="danger" @click="openChanges">Request changes</BaseButton>
+      <RouterLink v-if="review.taskId && previewable" class="review-header-preview" :to="`/tasks/${review.taskId}/preview`">Preview</RouterLink>
+      <BaseButton variant="danger" @click="openChanges">Request changes<template v-if="openFixes"> ({{ openFixes }})</template></BaseButton>
       <BaseButton
         variant="primary"
-        :disabled="!canApprove"
-        :title="canApprove ? '' : waitingForAi ? 'Waiting for the AI to flag risky files' : 'Mark the required files reviewed first'"
+        :disabled="!canApprove || !!openFixes"
+        :title="openFixes ? 'Send or remove your open fixes first' : canApprove ? '' : waitingForAi ? 'Waiting for the AI to flag risky files' : 'Mark the required files reviewed first'"
         @click="emit('decide', 'approved')"
       >Approve</BaseButton>
     </div>
@@ -86,7 +87,7 @@ function sendChanges() {
 
     <form v-if="changesOpen" class="review-header-changes" @submit.prevent="sendChanges">
       <label class="review-header-changes-label" for="review-header-comment">
-        What should change?{{ review.taskId ? ' The agent gets this, plus your Ask notes.' : '' }}
+        What should change?{{ review.taskId ? ` The agent gets this${openFixes ? `, your ${openFixes} fix${openFixes === 1 ? '' : 'es'}` : ''} and your Ask notes.` : '' }}
       </label>
       <textarea id="review-header-comment" ref="commentInput" v-model="comment" class="review-header-changes-input" rows="3" />
       <div class="review-header-changes-actions">
@@ -156,6 +157,18 @@ function sendChanges() {
   cursor: pointer;
 }
 .review-header-actions { display: flex; align-items: center; gap: var(--space-3); }
+.review-header-preview {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-text);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: none;
+  &:hover { background: var(--color-select-soft); }
+}
 .review-header-progress { font-size: var(--text-sm); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 .review-header-progress--done { color: var(--color-ok); }
 .review-header-decision { font-size: var(--text-sm); font-weight: 700; }
@@ -188,6 +201,6 @@ function sendChanges() {
   .review-header-title { font-size: var(--text-md); }
   .review-header-progress { flex-basis: 100%; }
   .review-header-actions { gap: var(--space-2); }
-  .review-header-actions :deep(.base-button) { min-height: 36px; }
+  .review-header-actions :deep(.base-button), .review-header-preview { min-height: 36px; }
 }
 </style>

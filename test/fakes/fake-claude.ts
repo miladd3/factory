@@ -2,7 +2,7 @@
 // Fake `claude` CLI for tests: same stream-json events as the real one (see docs/notes/claude-stream-json.md).
 // Control with FAKE_AGENT_DIR: it reads script.json ([{ kind, nth?, action?, ... }]) and appends each call to calls.jsonl.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, matchesGlob } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export type Kind = 'spec' | 'implement' | 'review' | 'overview' | 'labels' | 'flow' | 'ask'
@@ -55,6 +55,8 @@ appendFileSync(callsFile, JSON.stringify({ provider: process.env.FAKE_PROVIDER ?
 const script: Step[] = existsSync(join(dir, 'script.json')) ? JSON.parse(readFileSync(join(dir, 'script.json'), 'utf8')) : []
 // Markers in the prompt (from a task title) script one task without touching script.json (used by Playwright):
 // [fake:limit] → first implement call hits the limit (reset in 4 s); [fake:question] → first implement call asks a question.
+// [fake:slow] → every implement call works for 6 s first (time to send it a message).
+// [fake:notes] → the AI review passes but leaves two minor notes (for the follow-up card).
 const markerLine = prompt.split('\n').find((l) => /\[fake:(limit|question)\]/.test(l))
 const marker = markerLine?.match(/\[fake:(limit|question)\]/)?.[1]
 const firstForMarker = !!markerLine && kind === 'implement' &&
@@ -62,12 +64,17 @@ const firstForMarker = !!markerLine && kind === 'implement' &&
 const step: Step = firstForMarker
   ? { kind, action: marker as 'limit' | 'question', resetInMs: 4000 }
   : script.find((s) => s.kind === kind && (s.nth === undefined || s.nth === nth)) ?? { kind }
+if (kind === 'implement' && /\[fake:slow\]/.test(prompt) && !step.sleepMs) step.sleepMs = 6000
 const control = existsSync(join(dir, 'control.json')) ? JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8')) : {}
 
 const out = (o: unknown) => process.stdout.write(JSON.stringify(o) + '\n')
 const now = Math.floor(Date.now() / 1000)
 
 out({ type: 'system', subtype: 'init', cwd: process.cwd(), session_id: session, tools: [], model: 'fake' })
+if (kind === 'implement' || kind === 'spec') {
+  const note = resume ? 'Picking up where I stopped, with your feedback.' : kind === 'spec' ? 'Reading the repo to write the spec.' : 'Reading the code before changing it.'
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: note }] }, session_id: session })
+}
 
 if (step.sleepMs) await new Promise((r) => setTimeout(r, step.sleepMs))
 
@@ -109,7 +116,10 @@ switch (kind) {
       'src/billing/feature.ts': `export function feature(n: number): number {\n  return helper(n) + ${nth}\n}\n\nexport function helper(n: number): number {\n  return n * 2\n}\n`,
       'src/billing/feature.test.ts': `import { feature } from './feature'\n\ntest('feature', () => {\n  expect(feature(1)).toBe(${2 + nth})\n})\n`,
     }
-    if (step.action !== 'empty') write(files)
+    // Like a real agent, it keeps away from paths the spec locks (unless the script says what to write).
+    const locks = prompt.match(/^Locked by the human, do not change \(files or globs\): (.+)$/m)?.[1].split(', ') ?? []
+    const allowed = step.writeFiles ? files : Object.fromEntries(Object.entries(files).filter(([p]) => !locks.some((g) => g === p || matchesGlob(p, g))))
+    if (step.action !== 'empty') write(allowed)
     data = { status: 'done', summary: `Implemented the feature (attempt ${nth}).`,
       labels: [{ file: 'src/billing/feature.ts', symbol: 'feature', word: 'computes', sentence: 'Computes the feature value from n.' }] }
     break
@@ -117,7 +127,12 @@ switch (kind) {
   case 'review':
     data = step.action === 'fail_review'
       ? { pass: false, summary: 'Missing a test for the edge case.', issues: [{ file: 'src/billing/feature.ts', line: 1, severity: 'blocker', text: 'No test for n = 0' }] }
-      : { pass: true, summary: 'Matches the spec.', issues: [] }
+      : /\[fake:notes\]/.test(prompt)
+        ? { pass: true, summary: 'Matches the spec; two small things left.', issues: [
+          { file: 'src/billing/feature.ts', line: 2, severity: 'minor', text: 'helper(n) is not checked for negative n' },
+          { file: 'src/billing/feature.test.ts', line: 3, severity: 'minor', text: 'Only one case is tested' },
+        ] }
+        : { pass: true, summary: 'Matches the spec.', issues: [] }
     break
   case 'overview': {
     const files = [...prompt.matchAll(/^- (\S+) \(/gm)].map((m) => m[1])

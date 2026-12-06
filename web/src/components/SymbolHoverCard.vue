@@ -2,7 +2,7 @@
 import type { ChangeKind, HoverInfo } from '@shared/types'
 
 defineProps<{ symbol: string; info: HoverInfo | null; loading: boolean; labeling: boolean }>()
-const emit = defineEmits<{ ask: [] }>()
+const emit = defineEmits<{ ask: []; fix: [] }>()
 
 const CHANGE_TEXT: Record<ChangeKind, string> = { added: 'added by this change', changed: 'changed by this change', used: 'only used here' }
 </script>
@@ -20,7 +20,10 @@ const CHANGE_TEXT: Record<ChangeKind, string> = { added: 'added by this change',
       <span class="symbol-hover-card-change" :class="`symbol-hover-card-change--${info.change}`">{{ CHANGE_TEXT[info.change] }}</span>
       <span v-if="info.definedIn" class="symbol-hover-card-where">{{ info.definedIn.file }}:{{ info.definedIn.line }}</span>
     </footer>
-    <button class="symbol-hover-card-ask" type="button" @click="emit('ask')">Ask about this</button>
+    <div class="symbol-hover-card-actions">
+      <button class="symbol-hover-card-ask" type="button" @click="emit('ask')">Ask about this</button>
+      <button class="symbol-hover-card-ask" type="button" @click="emit('fix')">Fix this…</button>
+    </div>
   </div>
 </template>
 
@@ -56,8 +59,8 @@ const CHANGE_TEXT: Record<ChangeKind, string> = { added: 'added by this change',
 }
 .symbol-hover-card-change { font-weight: 700; }
 .symbol-hover-card-where { font-family: var(--font-name); opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.symbol-hover-card-actions { display: flex; gap: var(--space-4); }
 .symbol-hover-card-ask {
-  align-self: flex-start;
   padding: 0;
   border: none;
   background: none;

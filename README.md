@@ -8,6 +8,14 @@ This build covers milestones M1–M3:
 - **M2 agents**: `claude` (stream-json) and `codex` (`app-server`) runners, one git worktree per task, a queue where hover/Ask/flow always go first, background runs that stop at `reserve_for_review`, and pause/resume of the same agent session at the plan limit (SPEC §8.2), with `wait`, `switch_agent` and `api_key` modes.
 - **M3 pipeline**: board, spec with touch map, the three gates (spec, code review, merge), verify commands plus an AI second-opinion review, PR creation, merge, and a `factory.yaml` editor (form or raw YAML).
 
+On top of the pipeline, a task is a conversation (the home page is a prompt box; the board moved to `/board`):
+
+- **Type on a task at any time.** What a message does depends on the state: while an agent works it is stopped, given the message, and resumed in the same session; at the spec gate it asks for a new draft; when blocked it answers; at review or merge it sends the code back; on a failed task it retries with it.
+- **Edit the spec at its gate**: goal, criteria, and each touch-map path as Important, Boring or Don't touch. A class you pick wins in the review. Locked paths (files or globs) are listed in the agent's prompt, and any change to them is reverted after the run, logged, and sent back to the agent. Unlock from the task page.
+- **Preview**: with `preview.command` in `factory.yaml`, Factory runs the task's branch (and, to compare, the base branch) on a free `$PORT` and shows it in the page.
+- **Fix this** in the review: click a line number, or "Fix this…" on a name, to save a change request. Open fixes go to the agent with Request changes and block Approve until then.
+- **What next?** on a merged task starts a follow-up task from what you type and the AI review's leftover notes.
+
 Every page works on a phone (FRONTEND.md §7).
 
 ## Run it locally
@@ -48,6 +56,16 @@ Repositories are added by their path inside the container (`/repos/project`). Wo
 ## Configuration
 
 Per repository, in `factory.yaml` (editable on the Settings page; see SPEC §7). Note the importance list form: `- default: boring` and `- ai_flags: true` are list items (the SPEC example puts `ai_flags` after the list, which is not valid YAML).
+
+Preview, to try a task's branch in the browser:
+
+```yaml
+preview:
+  command: npm run dev -- --port $PORT   # must listen on $PORT; runs in the task's worktree
+  path: /                                # page to open
+```
+
+The command runs with Factory's secrets removed, in its own process group (stopped with the task, on merge, and when Factory exits). `FACTORY_PREVIEW_TIMEOUT_MS` (default 120000) is how long it may take to start listening.
 
 Server environment variables:
 

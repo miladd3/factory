@@ -1,5 +1,5 @@
 // Small display helpers.
-import type { TaskState } from '@shared/types'
+import type { MessageEffect, TaskState } from '@shared/types'
 
 export function clock(ms: number): string {
   const d = new Date(ms)
@@ -31,3 +31,23 @@ export const STATE_LABEL: Record<TaskState, string> = {
 
 /** States where the task waits for the human. */
 export const NEEDS_YOU: TaskState[] = ['awaiting_spec_approval', 'blocked', 'awaiting_review', 'ready_to_merge', 'failed']
+
+/** A prompt typed on the home page → a task title (its first line, shortened) and the full text as details. */
+export function splitPrompt(text: string): { title: string; body: string } {
+  const t = text.trim()
+  const first = t.split('\n')[0].trim()
+  const title = first.length > 100 ? `${first.slice(0, 97).replace(/\s+\S*$/, '')}…` : first
+  return { title, body: title === t ? '' : t }
+}
+
+/** What a message typed on a task did (MessageEffect). */
+export const EFFECT_LABEL: Record<MessageEffect, string> = {
+  steer: 'Sent to the agent while it worked',
+  spec_changes: 'Asked for a new spec',
+  answer: 'Answered the agent',
+  code_changes: 'Sent the code back for changes',
+  retry: 'Retried with this',
+}
+
+/** States where an agent is working on the task. */
+export const WORKING: TaskState[] = ['speccing', 'implementing', 'verifying']

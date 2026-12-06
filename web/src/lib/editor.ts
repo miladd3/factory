@@ -25,13 +25,20 @@ export interface EditorHandlers {
   /** Build hover content for a symbol, or null for no tooltip. */
   hover: (symbol: string) => { dom: HTMLElement; destroy?: () => void } | null
   click: (symbol: string) => void
+  /** A line number was clicked (to ask for a fix on that line). */
+  line?: (line: number) => void
 }
+
+/** A change request shown under its line. */
+export interface LineNote { line: number; text: string }
 
 export interface CodeEditor {
   setDoc(doc: CodeDoc): void
   revealLine(line: number): void
   /** Keep every occurrence of this name highlighted (the one being asked about), or none. */
   setActiveSymbol(name: string | null): void
+  /** Show these change requests under their lines (replaces the previous ones). */
+  setLineNotes(notes: LineNote[]): void
   destroy(): void
 }
 
@@ -78,6 +85,15 @@ const theme = EditorView.theme({
     backgroundColor: 'var(--color-select)', color: 'var(--color-select-text)', textDecoration: 'none',
   },
   '.cm-activeLine': { backgroundColor: 'transparent' },
+  '&.cm-lineNumbers-clickable .cm-lineNumbers .cm-gutterElement': { cursor: 'pointer' },
+  '&.cm-lineNumbers-clickable .cm-lineNumbers .cm-gutterElement:hover': { backgroundColor: 'var(--color-select)', color: 'var(--color-select-text)' },
+  '.cm-line-noted': { boxShadow: 'inset 3px 0 0 var(--color-select)' },
+  '.cm-line-note': {
+    margin: '2px 16px 6px calc(16px + 3ch)', padding: '4px 10px', borderLeft: '3px solid var(--color-select)',
+    backgroundColor: 'var(--color-select-soft)', color: 'var(--color-text)', fontFamily: 'var(--font-ui)',
+    fontSize: '12px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+  },
+  '.cm-line-note-kicker': { fontWeight: '700', marginRight: '6px', color: 'var(--color-select)' },
   '.cm-flash': { animation: 'cm-flash 1.6s ease-out' },
   '@keyframes cm-flash': { from: { backgroundColor: 'color-mix(in srgb, var(--color-accent) 25%, transparent)' }, to: {} },
 })
@@ -115,6 +131,43 @@ function diffDecorations(doc: CodeDoc): Extension {
     provide: (f) => EditorView.decorations.from(f),
   })
 }
+
+class NoteWidget extends WidgetType {
+  constructor(readonly text: string) { super() }
+  eq(o: NoteWidget) { return o.text === this.text }
+  toDOM() {
+    const el = document.createElement('div')
+    el.className = 'cm-line-note'
+    const k = document.createElement('span')
+    k.className = 'cm-line-note-kicker'
+    k.textContent = 'Fix:'
+    el.append(k, this.text)
+    return el
+  }
+}
+
+const setNotes = StateEffect.define<LineNote[]>()
+const notesField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    for (const e of tr.effects) {
+      if (!e.is(setNotes)) continue
+      const total = tr.state.doc.lines
+      const ranges: { from: number; deco: Decoration }[] = []
+      for (const n of [...e.value].sort((a, b) => a.line - b.line)) {
+        if (n.line < 1 || n.line > total) continue
+        const l = tr.state.doc.line(n.line)
+        ranges.push({ from: l.from, deco: Decoration.line({ class: 'cm-line-noted' }) })
+        ranges.push({ from: l.to, deco: Decoration.widget({ widget: new NoteWidget(n.text), block: true, side: 1 }) })
+      }
+      const b = new RangeSetBuilder<Decoration>()
+      for (const r of ranges) b.add(r.from, r.from, r.deco)
+      deco = b.finish()
+    }
+    return deco
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
 
 const setActive = StateEffect.define<string | null>()
 const activeField = StateField.define<string | null>({
@@ -168,7 +221,20 @@ export function createEditor(parent: HTMLElement, handlers: EditorHandlers): Cod
       view.setState(EditorState.create({
         doc: doc.content,
         extensions: [
-          lineNumbers(),
+          handlers.line
+            ? [
+              lineNumbers({
+                domEventHandlers: {
+                  click: (v, block) => {
+                    handlers.line!(v.state.doc.lineAt(block.from).number)
+                    return true
+                  },
+                },
+              }),
+              EditorView.editorAttributes.of({ class: 'cm-lineNumbers-clickable' }),
+            ]
+            : lineNumbers(),
+          notesField,
           EditorState.readOnly.of(true),
           EditorView.editable.of(false),
           languageExt(doc.language),
@@ -209,6 +275,9 @@ export function createEditor(parent: HTMLElement, handlers: EditorHandlers): Cod
     },
     setActiveSymbol(name) {
       view.dispatch({ effects: setActive.of(name) })
+    },
+    setLineNotes(notes) {
+      view.dispatch({ effects: setNotes.of(notes) })
     },
     destroy: () => view.destroy(),
   }

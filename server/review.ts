@@ -14,8 +14,8 @@ import { schedule } from './queue.ts'
 import type { AgentRequest } from './agents/types.ts'
 import type { GitHost } from './github.ts'
 import type {
-  AskThread, ChangeKind, ChangedFile, Decision, FactoryConfig, FileView, Flow, FlowStep, HoverInfo, Review, ReviewRef,
-  SymbolInfo, SymbolLabel,
+  AskThread, ChangeKind, ChangedFile, Decision, FactoryConfig, FileView, Flow, FlowStep, HoverInfo, Review, ReviewComment,
+  ReviewRef, SymbolInfo, SymbolLabel,
 } from '../shared/types.ts'
 
 interface State {
@@ -589,9 +589,56 @@ export async function setFile(key: string, input: { path: string; override?: 'im
   return getReview(key)
 }
 
+// ---------------------------------------------------------------- change requests ("Fix this")
+
+interface CommentRow { id: number; review_key: string; file: string; line: number | null; symbol: string | null; text: string; source: ReviewComment['source']; status: ReviewComment['status']; at: string }
+const toComment = (r: CommentRow): ReviewComment => ({
+  id: r.id, file: r.file, line: r.line ?? undefined, symbol: r.symbol ?? undefined, text: r.text, source: r.source, status: r.status, at: r.at,
+})
+
+export async function listComments(key: string): Promise<ReviewComment[]> {
+  await state(key)
+  return db.all<CommentRow>('SELECT * FROM review_comments WHERE review_key = ? ORDER BY id', key).map(toComment)
+}
+
+/** Open change requests, in the form the agent gets them. */
+export function openComments(key: string): string[] {
+  return db.all<CommentRow>("SELECT * FROM review_comments WHERE review_key = ? AND status = 'open' ORDER BY id", key)
+    .map((c) => `- ${c.file}${c.line ? `:${c.line}` : ''}${c.symbol ? ` (${c.symbol})` : ''}: ${c.text}`)
+}
+
+export async function addComment(key: string, input: { file: string; line?: number; symbol?: string; text: string; source: ReviewComment['source'] }): Promise<ReviewComment> {
+  const st = await state(key)
+  if (typeof input.text !== 'string' || !input.text.trim()) throw new HttpError(400, 'say what should change')
+  if (!['line', 'symbol', 'ask'].includes(input.source)) throw new HttpError(400, 'source must be line, symbol or ask')
+  if (typeof input.file !== 'string' || !input.file) throw new HttpError(400, 'file is required')
+  // Fixes may be about any file of the repo at this commit (Ask and hover reach unchanged files too).
+  if (!st.files.some((f) => f.path === input.file) && !st.index.files.has(input.file)) throw new HttpError(400, `unknown file: ${input.file}`)
+  const line = input.line === undefined || input.line === null ? null : Number(input.line)
+  if (line !== null && (!Number.isInteger(line) || line < 1)) throw new HttpError(400, 'line must be a positive number')
+  if (input.source === 'line' && line === null) throw new HttpError(400, 'a line comment needs a line')
+  const symbol = typeof input.symbol === 'string' && input.symbol ? input.symbol.slice(0, 200) : null
+  const id = db.run('INSERT INTO review_comments (review_key, file, line, symbol, text, source, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    key, input.file, line, symbol, input.text.trim().slice(0, 4000), input.source, db.now())
+  return toComment(db.get<CommentRow>('SELECT * FROM review_comments WHERE id = ?', id)!)
+}
+
+export function deleteComment(key: string, id: number) {
+  const r = db.get<CommentRow>('SELECT * FROM review_comments WHERE id = ? AND review_key = ?', id, key)
+  if (!r) throw new HttpError(404, 'no such comment')
+  if (r.status === 'sent') throw new HttpError(409, 'this fix was already sent to the agent')
+  db.run('DELETE FROM review_comments WHERE id = ?', id)
+}
+
+function markCommentsSent(key: string) {
+  db.run("UPDATE review_comments SET status = 'sent' WHERE review_key = ? AND status = 'open'", key)
+}
+
 export async function decide(key: string, decision: Decision, comment?: string) {
   if (decision !== 'approved' && decision !== 'changes_requested') throw new HttpError(400, 'decision must be approved or changes_requested')
   const r = await getReview(key)
+  const open = openComments(key)
+  if (decision === 'approved' && open.length) throw new HttpError(409, `you have ${open.length} open change request${open.length === 1 ? '' : 's'}: send them with Request changes, or remove them`)
   if (decision === 'approved') {
     // The AI may still raise a boring file to important (SPEC §7): wait for it before the gate counts files.
     if (r.aiStatus === 'pending' && r.gate === 'important_only' && (await state(key)).cfg.importance.ai_flags)
@@ -601,8 +648,11 @@ export async function decide(key: string, decision: Decision, comment?: string) 
   }
   // A task's decision moves the pipeline (push, PR); the approval is recorded only once that worked.
   if (r.taskId && onDecision) await onDecision(r.taskId, key, decision, comment)
+  if (decision === 'changes_requested') markCommentsSent(key)
+  // The record says what was asked for: the comment and the fixes that went with it.
+  const said = [comment?.trim(), decision === 'changes_requested' && open.length ? open.join('\n') : ''].filter(Boolean).join('\n')
   db.run('INSERT INTO approvals (task_id, review_key, gate, decision, comment, at) VALUES (?, ?, ?, ?, ?, ?)',
-    r.taskId ?? null, key, 'code_review', decision, comment?.trim() || null, db.now())
+    r.taskId ?? null, key, 'code_review', decision, said || null, db.now())
   return getReview(key)
 }
 

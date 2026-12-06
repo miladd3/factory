@@ -1,5 +1,7 @@
 // Thin wrapper around the git CLI. The only module that runs `git`.
 import { execFile, spawn } from 'node:child_process'
+import { readFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { FileStatus, RemovedBlock } from '../shared/types.ts'
 
 export class GitError extends Error {
@@ -267,4 +269,40 @@ export async function fetchPull(repo: string, number: number, token?: string): P
 
 export async function fetchBranch(repo: string, branch: string) {
   await git(repo, ['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]).catch(() => {})
+}
+
+// ---------------------------------------------------------------- task worktree changes (live file list, locked paths)
+
+/** Files a worktree changed against where it forked from `base`: committed, staged, unstaged and untracked. */
+export async function worktreeChanges(dir: string, base: string): Promise<{ path: string; status: 'added' | 'modified' | 'deleted'; additions: number; deletions: number }[]> {
+  const fork = await mergeBase(dir, base, 'HEAD').catch(() => base)
+  const out = new Map<string, { path: string; status: 'added' | 'modified' | 'deleted'; additions: number; deletions: number }>()
+  const names = (await git(dir, ['diff', '--name-status', '--no-renames', '-z', fork])).split('\0')
+  for (let i = 0; i + 1 < names.length; i += 2) {
+    const code = names[i]
+    out.set(names[i + 1], { path: names[i + 1], status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified', additions: 0, deletions: 0 })
+  }
+  for (const line of (await git(dir, ['diff', '--numstat', '--no-renames', fork])).split('\n')) {
+    const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/)
+    const c = m && out.get(m[3])
+    if (c) Object.assign(c, { additions: Number(m[1]) || 0, deletions: Number(m[2]) || 0 })
+  }
+  for (const p of (await git(dir, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)) {
+    const text = await readFile(join(dir, p), 'utf8').catch(() => '')
+    out.set(p, { path: p, status: 'added', additions: text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0, deletions: 0 })
+  }
+  return [...out.values()].sort((a, b) => a.path.localeCompare(b.path))
+}
+
+/** Put paths back the way they were where the worktree forked from `base` (deleting ones that didn't exist). */
+export async function restorePaths(dir: string, base: string, paths: string[]) {
+  const fork = await mergeBase(dir, base, 'HEAD').catch(() => base)
+  for (const p of paths) {
+    if ((await git(dir, ['ls-tree', '--name-only', fork, '--', p])).trim()) {
+      await git(dir, ['checkout', fork, '--', p])
+    } else {
+      await git(dir, ['rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', p])
+      await rm(join(dir, p), { force: true })
+    }
+  }
 }

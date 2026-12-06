@@ -3,16 +3,16 @@ import { getJson, postJson, query } from '@/lib/http'
 import { useServerEvents } from './useServerEvents'
 import type { Task } from '@shared/types'
 
-/** Tasks of one repo, kept fresh by server events. */
-export function useTasks(repoId: Ref<number | null>) {
+/** Tasks of one repo (or of every repo, with `all`), kept fresh by server events. */
+export function useTasks(repoId: Ref<number | null>, opts: { all?: boolean } = {}) {
   const tasks = ref<Task[]>([])
   const error = ref<string | null>(null)
   let pending: ReturnType<typeof setTimeout> | undefined
 
   async function load() {
-    if (!repoId.value) return void (tasks.value = [])
+    if (!repoId.value && !opts.all) return void (tasks.value = [])
     try {
-      tasks.value = await getJson<Task[]>(`/tasks?${query({ repo: repoId.value })}`)
+      tasks.value = await getJson<Task[]>(opts.all ? '/tasks' : `/tasks?${query({ repo: repoId.value! })}`)
       error.value = null
     } catch (e) {
       error.value = (e as Error).message
@@ -28,8 +28,8 @@ export function useTasks(repoId: Ref<number | null>) {
   const tick = setInterval(load, 60_000)
   onUnmounted(() => clearInterval(tick))
 
-  async function create(input: { title: string; body: string; start: boolean }) {
-    const t = await postJson<Task>('/tasks', { repoId: repoId.value, ...input })
+  async function create(input: { title: string; body: string; start: boolean; repoId?: number }) {
+    const t = await postJson<Task>('/tasks', { repoId: input.repoId ?? repoId.value, ...input })
     await load()
     return t
   }

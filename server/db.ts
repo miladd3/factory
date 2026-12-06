@@ -67,7 +67,26 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS token_log (provider TEXT NOT NULL, at INTEGER NOT NULL, tokens INTEGER NOT NULL);
 
   CREATE TABLE IF NOT EXISTS api_spend (month TEXT PRIMARY KEY, usd REAL NOT NULL);
+
+  CREATE TABLE IF NOT EXISTS task_messages (
+    id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), text TEXT NOT NULL,
+    effect TEXT NOT NULL, at TEXT NOT NULL);
+
+  CREATE TABLE IF NOT EXISTS review_comments (
+    id INTEGER PRIMARY KEY, review_key TEXT NOT NULL, file TEXT NOT NULL, line INTEGER, symbol TEXT,
+    text TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', at TEXT NOT NULL);
 `)
+
+/** Columns added after the first release: add them to databases created before. */
+function addColumn(table: string, column: string, type: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+  if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+}
+addColumn('tasks', 'parent_id', 'INTEGER')
+/** The spec as the agent wrote it, before the human edited it on the page. */
+addColumn('specs', 'original', 'TEXT')
+/** Set when the approval came from a message typed on the task (the timeline shows the message instead). */
+addColumn('approvals', 'message_id', 'INTEGER')
 
 export const now = () => new Date().toISOString()
 
