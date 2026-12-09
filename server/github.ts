@@ -1,8 +1,9 @@
 // Git host behind one interface (SPEC §10). The REST client talks to api.github.com, or to the
-// local fake used by tests (FACTORY_GITHUB_API). The token comes from GITHUB_TOKEN and is only sent
+// local fake used by tests (FACTORY_GITHUB_API). The token comes from GITHUB_TOKEN or the welcome page and is only sent
 // in request headers.
 import { env } from './env.ts'
 import { HttpError } from './repos.ts'
+import type { GithubRepo } from '../shared/types.ts'
 
 export interface PullInfo {
   number: number
@@ -21,6 +22,11 @@ export interface GitHost {
   findOpenPull(slug: string, head: string): Promise<PullInfo | null>
   createPull(slug: string, input: { title: string; body: string; head: string; base: string }): Promise<PullInfo>
   mergePull(slug: string, number: number): Promise<void>
+  getRepo(slug: string): Promise<{ slug: string; cloneUrl: string; defaultBranch: string }>
+  /** Repositories the token can reach, most recently pushed first. */
+  listRepos(): Promise<GithubRepo[]>
+  /** Throws when GitHub refuses the token. */
+  checkToken(token: string): Promise<void>
 }
 
 function toPull(p: any): PullInfo {
@@ -31,8 +37,8 @@ function toPull(p: any): PullInfo {
   }
 }
 
-export function restHost(api = env.github.api, token = env.github.token): GitHost {
-  async function call(method: string, path: string, body?: unknown) {
+export function restHost(api = env.github.api, currentToken = () => env.github.token): GitHost {
+  async function call(method: string, path: string, body?: unknown, token = currentToken()) {
     const res = await fetch(`${api}${path}`, {
       method,
       headers: {
@@ -47,7 +53,7 @@ export function restHost(api = env.github.api, token = env.github.token): GitHos
     const text = await res.text()
     const data = text ? JSON.parse(text) : null
     if (!res.ok) {
-      const hint = res.status === 401 || res.status === 403 ? ' (check GITHUB_TOKEN)' : ''
+      const hint = res.status === 401 || res.status === 403 ? ' (check the GitHub token)' : ''
       throw new HttpError(res.status === 404 ? 404 : 502, `GitHub ${method} ${path}: ${res.status} ${data?.message ?? text}${hint}`)
     }
     return data
@@ -66,6 +72,17 @@ export function restHost(api = env.github.api, token = env.github.token): GitHos
     },
     async mergePull(slug, n) {
       await call('PUT', `/repos/${slug}/pulls/${n}/merge`, { merge_method: 'merge' })
+    },
+    async getRepo(slug) {
+      const r = await call('GET', `/repos/${slug}`)
+      return { slug: r.full_name, cloneUrl: r.clone_url, defaultBranch: r.default_branch }
+    },
+    async listRepos() {
+      const list = await call('GET', '/user/repos?sort=pushed&per_page=100')
+      return (list as any[]).map((r) => ({ slug: r.full_name, private: !!r.private }))
+    },
+    async checkToken(token) {
+      await call('GET', '/user', undefined, token)
     },
   }
 }

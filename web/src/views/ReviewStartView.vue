@@ -84,7 +84,7 @@ onMounted(async () => {
         <label v-else class="review-start-view-field">
           <span>Pull request number</span>
           <input v-model="pr" inputmode="numeric" pattern="[0-9]+" placeholder="42" required />
-          <small class="review-start-view-hint">The repo's origin must be on GitHub (or its GitHub name set in Settings), and GITHUB_TOKEN set for private repos.</small>
+          <small class="review-start-view-hint">The repo's origin must be on GitHub (or its GitHub name set in Settings), and GitHub connected for private repos.</small>
         </label>
         <datalist id="review-start-view-branches">
           <option v-for="b in branches" :key="b" :value="b" />

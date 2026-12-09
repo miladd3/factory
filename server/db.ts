@@ -75,6 +75,10 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS review_comments (
     id INTEGER PRIMARY KEY, review_key TEXT NOT NULL, file TEXT NOT NULL, line INTEGER, symbol TEXT,
     text TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', at TEXT NOT NULL);
+
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+  CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 `)
 
 /** Columns added after the first release: add them to databases created before. */

@@ -1,4 +1,6 @@
 // The only place that knows how requests are made (FRONTEND.md §4).
+import { authHeaders, sessionEnded } from './session'
+
 export class HttpError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -11,7 +13,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const res = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers: { ...authHeaders(), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const text = await res.text()
@@ -21,6 +23,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   } catch {
     data = { error: text }
   }
+  if (res.status === 401) sessionEnded()
   if (!res.ok) throw new HttpError(res.status, data?.error ?? text ?? res.statusText)
   return data as T
 }

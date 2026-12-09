@@ -85,7 +85,7 @@ const otherName = computed(() => (mode.value === 'form' ? 'YAML' : 'form'))
               </label>
               <BaseButton type="submit" class="settings-view-inline-button" aria-label="Save GitHub repo" :disabled="repoSaving">Save</BaseButton>
             </form>
-            <p class="settings-view-help">Leave empty for a local-only repo.</p>
+            <p class="settings-view-help">Leave empty for a local-only repo. <RouterLink to="/welcome">Claude and GitHub sign-in</RouterLink></p>
 
             <form class="settings-view-inline" @submit.prevent="saveDefaultBranch">
               <label class="settings-view-field">

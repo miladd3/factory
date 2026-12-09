@@ -52,8 +52,8 @@ export interface UsageSample {
 
 export interface Provider {
   name: ProviderName
-  /** Binary present and logged in. Cached briefly. */
-  available(): Promise<boolean>
+  /** Binary present and logged in. Cached briefly; `fresh` asks again. */
+  available(fresh?: boolean): Promise<boolean>
   run<T = unknown>(req: AgentRequest): Promise<AgentResult<T>>
 }
 

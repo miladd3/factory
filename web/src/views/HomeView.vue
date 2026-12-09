@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppBar from '@/components/AppBar.vue'
 import BaseButton from '@/components/BaseButton.vue'
-import RepoAddForm from '@/components/RepoAddForm.vue'
+import RepoPicker from '@/components/RepoPicker.vue'
 import TaskRow from '@/components/TaskRow.vue'
 import { useRepos } from '@/composables/useRepos'
 import { useTasks } from '@/composables/useTasks'
@@ -11,7 +11,7 @@ import { NEEDS_YOU, WORKING, splitPrompt } from '@/lib/format'
 
 // Home: say what to build, and see what waits for you (SPEC §2: the human steps in only where it matters).
 const router = useRouter()
-const { repos, current, load: loadRepos, select, add } = useRepos()
+const { repos, current, load: loadRepos, select } = useRepos()
 const { tasks, create } = useTasks(ref(null), { all: true })
 
 const repoName = (id: number) => repos.value.find((r) => r.id === id)?.name
@@ -48,16 +48,6 @@ function reuse(title: string) {
 }
 
 const addingRepo = ref(false)
-const repoError = ref<string | null>(null)
-async function addRepo(path: string) {
-  repoError.value = null
-  try {
-    await add(path)
-    addingRepo.value = false
-  } catch (e) {
-    repoError.value = (e as Error).message
-  }
-}
 
 function onRepoChange(e: Event) {
   const v = (e.target as HTMLSelectElement).value
@@ -77,9 +67,12 @@ onMounted(loadRepos)
     <main class="home-view-main">
       <section v-if="repos.length === 0 || addingRepo" class="home-view-onboard">
         <h1 class="home-view-title">{{ repos.length ? 'Add a repository' : 'Start with a repository' }}</h1>
-        <p class="home-view-lead">A local git clone on this machine. Agents work in their own worktrees; your checkout is not touched.</p>
-        <RepoAddForm :cancellable="repos.length > 0" @add="addRepo" @cancel="addingRepo = false" />
-        <p v-if="repoError" class="home-view-error" role="alert">{{ repoError }}</p>
+        <p class="home-view-lead">Agents work in their own copies of it; your checkout is not touched.</p>
+        <RepoPicker @added="addingRepo = false" />
+        <div class="home-view-onboard-actions">
+          <RouterLink to="/welcome" class="home-view-connect">Connect Claude and GitHub</RouterLink>
+          <BaseButton v-if="repos.length" @click="addingRepo = false">Cancel</BaseButton>
+        </div>
       </section>
 
       <template v-else-if="current">
@@ -156,6 +149,8 @@ onMounted(loadRepos)
 .home-view-title { margin: 0 0 var(--space-2); font-family: var(--font-name); font-size: 26px; letter-spacing: -0.01em; }
 .home-view-lead { margin: 0; color: var(--color-text-muted); }
 .home-view-onboard { display: flex; flex-direction: column; gap: var(--space-3); }
+.home-view-onboard-actions { display: flex; justify-content: space-between; align-items: center; }
+.home-view-connect { display: inline-flex; align-items: center; min-height: 36px; color: var(--color-text); }
 .home-view-error { margin: 0; color: var(--color-important); font-size: var(--text-sm); }
 
 .home-view-prompt { border: 2px solid var(--color-text); background: var(--color-surface); &:focus-within { border-color: var(--color-select); } }

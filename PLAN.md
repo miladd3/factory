@@ -1,6 +1,6 @@
 # Factory build plan (M1–M3, single user)
 
-Source of truth: SPEC.md v0.2 and FRONTEND.md. The prototype in `/home/milad/Projects/factory` is reference only.
+Source of truth: SPEC.md v0.2 and FRONTEND.md. The prototype in `prototype/` is reference only.
 
 ## Stack (kept from the prototype)
 

@@ -1,18 +1,27 @@
 // Process settings from environment variables. Read once at startup.
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const dataDir = resolve(process.env.FACTORY_DATA_DIR ?? 'data')
+const envToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || undefined
+/** The GitHub token saved from the welcome page. */
+const tokenFile = resolve(dataDir, 'github-token')
+const savedToken = () => (existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() || undefined : undefined)
 
 export const env = {
   port: Number(process.env.PORT ?? 4317),
   host: process.env.HOST ?? '127.0.0.1',
-  /** Optional single password (SPEC §3). HTTP basic auth, any user name. */
-  password: process.env.FACTORY_PASSWORD,
+  /** Optional single password (SPEC §3). Wins over one chosen on the welcome page. */
+  password: process.env.FACTORY_PASSWORD || undefined,
+  /** Stay locked until someone enters the setup code and chooses a password (server/auth.ts). */
+  setup: process.env.FACTORY_SETUP === '1',
   /** Extra host names the UI may be reached by when no password is set (comma separated). */
   allowedHosts: (process.env.FACTORY_ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
   dataDir,
   dbFile: resolve(process.env.FACTORY_DB ?? `${dataDir}/factory.db`),
   worktreeDir: resolve(process.env.FACTORY_WORKTREES ?? `${dataDir}/worktrees`),
+  /** Where repositories picked from GitHub are cloned. */
+  reposDir: resolve(process.env.FACTORY_REPOS ?? `${dataDir}/repos`),
   claudeBin: process.env.FACTORY_CLAUDE_BIN ?? 'claude',
   codexBin: process.env.FACTORY_CODEX_BIN ?? 'codex',
   models: {
@@ -30,7 +39,9 @@ export const env = {
   anthropicApiKey: process.env.FACTORY_ANTHROPIC_API_KEY || undefined,
   github: {
     api: (process.env.FACTORY_GITHUB_API ?? 'https://api.github.com').replace(/\/$/, ''),
-    token: process.env.GITHUB_TOKEN || process.env.GH_TOKEN || undefined,
+    token: envToken ?? savedToken(),
+    fromEnv: !!envToken,
+    tokenFile,
   },
   /** Optional webhook for pause/resume notifications (ntfy-compatible POST). */
   notifyUrl: process.env.FACTORY_NOTIFY_URL || undefined,

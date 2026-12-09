@@ -47,6 +47,25 @@ export interface ConfigDoc {
 
 // ---------------------------------------------------------------- repos
 
+/** Whether this browser may use Factory. `password` is false on an open (localhost) server. */
+export interface AuthState {
+  state: 'ok' | 'login' | 'setup'
+  password: boolean
+}
+
+export interface Connections {
+  claude: boolean
+  github: boolean
+  /** The token comes from GITHUB_TOKEN, so it can't be changed in the UI. */
+  githubFromEnv: boolean
+}
+
+export interface GithubRepo {
+  /** owner/name */
+  slug: string
+  private: boolean
+}
+
 export interface Repo {
   id: number
   path: string

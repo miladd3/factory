@@ -64,6 +64,11 @@ export function startFakeGitHub(opts: { repos: Record<string, string>; token: st
       res.end(JSON.stringify(data))
     }
     if (req.headers.authorization !== `Bearer ${opts.token}`) return reply(401, { message: 'Bad credentials' })
+    const repoJson = (slug: string) => ({ full_name: slug, private: true, clone_url: opts.repos[slug], default_branch: 'main' })
+    if (url.pathname === '/user') return reply(200, { login: 'me' })
+    if (url.pathname === '/user/repos') return reply(200, Object.keys(opts.repos).map(repoJson))
+    const one = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)$/)
+    if (one && opts.repos[one[1]]) return reply(200, repoJson(one[1]))
     const m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls(?:\/(\d+))?(\/merge)?$/)
     if (!m || !opts.repos[m[1]]) return reply(404, { message: 'Not Found' })
     const slug = m[1]

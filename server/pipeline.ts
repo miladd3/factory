@@ -9,6 +9,7 @@ import * as repos from './repos.ts'
 import * as review from './review.ts'
 import * as usage from './usage.ts'
 import * as preview from './preview.ts'
+import * as connect from './connect.ts'
 import { env } from './env.ts'
 import { emit, notify } from './events.ts'
 import { HttpError } from './repos.ts'
@@ -248,7 +249,11 @@ export async function create(input: { repoId: number; title: string; body?: stri
 
 export async function start(id: number): Promise<Task> {
   const r = expect(id, ['backlog'])
-  await assertConfigOk(repos.byId(r.repo_id).path)
+  const repo = repos.byId(r.repo_id)
+  await connect.refresh(repo, r.base)
+  await assertConfigOk(repo.path)
+  // The refresh takes a moment: a second click must not start it twice.
+  expect(id, ['backlog'])
   setState(id, 'speccing', { error: null })
   await startRun(id, 'spec')
   return toTask(taskRow(id))

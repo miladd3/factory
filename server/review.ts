@@ -115,7 +115,7 @@ export async function openPull(input: { repo: string; number: number }, host?: G
   if (!repo.github) throw new HttpError(400, `no GitHub repo known for ${repo.path}: set it on the repo first`)
   const pr = await host.getPull(repo.github, n)
   const ref = await git.fetchPull(repo.path, n, env.github.token)
-  await git.fetchBranch(repo.path, pr.baseRef)
+  await git.fetchBranch(repo.path, pr.baseRef, env.github.token)
   const base = (await git.tryResolve(repo.path, `refs/remotes/origin/${pr.baseRef}`)) ? `origin/${pr.baseRef}` : pr.baseRef
   const r = await openReview({ repo: repo.path, base, head: ref, pr: { number: n, url: pr.url } })
   // The PR description is the only spec an outside PR has (SPEC §6.3 Ask context).

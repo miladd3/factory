@@ -250,7 +250,10 @@ export async function push(repo: string, branch: string, token?: string) {
  * not on the command line (visible in `ps`), not in error messages, and never written to git config.
  */
 async function tokenEnv(repo: string, token?: string): Promise<NodeJS.ProcessEnv | undefined> {
-  const url = await remoteUrl(repo)
+  return urlTokenEnv(await remoteUrl(repo), token)
+}
+
+function urlTokenEnv(url: string | null, token?: string): NodeJS.ProcessEnv | undefined {
   if (!token || !url?.startsWith('https://')) return undefined
   const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
   return {
@@ -267,8 +270,12 @@ export async function fetchPull(repo: string, number: number, token?: string): P
   return ref
 }
 
-export async function fetchBranch(repo: string, branch: string) {
-  await git(repo, ['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]).catch(() => {})
+export async function clone(url: string, dir: string, token?: string) {
+  await git('.', ['clone', '--quiet', '--', url, dir], { env: urlTokenEnv(url, token) })
+}
+
+export async function fetchBranch(repo: string, branch: string, token?: string) {
+  await git(repo, ['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { env: await tokenEnv(repo, token) }).catch(() => {})
 }
 
 // ---------------------------------------------------------------- task worktree changes (live file list, locked paths)

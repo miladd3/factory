@@ -3,7 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFile } from 'node:fs/promises'
 import { existsSync, statSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
-import { timingSafeEqual } from 'node:crypto'
+import * as auth from './auth.ts'
+import * as connect from './connect.ts'
 import * as review from './review.ts'
 import * as repos from './repos.ts'
 import * as pipeline from './pipeline.ts'
@@ -104,6 +105,14 @@ route('POST', '/api/tasks/:id/retry', (p) => pipeline.retry(int(p.id)))
 route('POST', '/api/tasks/:id/merge', (p, _, b) => pipeline.merge(int(p.id), b))
 route('GET', '/api/runs/:id/events', (p, q) => pipeline.runEvents(int(p.id), Number(q.get('after') ?? 0)))
 
+// connecting a fresh server (welcome page)
+route('GET', '/api/connect', () => connect.status())
+route('POST', '/api/connect/claude', () => connect.claudeStart())
+route('POST', '/api/connect/claude/code', (_, __, b) => connect.claudeFinish(b.code))
+route('POST', '/api/connect/github', (_, __, b) => connect.saveGithub(b.token))
+route('GET', '/api/connect/github/repos', () => connect.githubRepos())
+route('POST', '/api/repos/clone', (_, __, b) => connect.clone(b.slug))
+
 route('GET', '/api/usage', () => usageReport())
 
 async function readBody(req: IncomingMessage): Promise<any> {
@@ -157,15 +166,6 @@ function events(req: IncomingMessage, res: ServerResponse) {
   })
 }
 
-function authorized(req: IncomingMessage): boolean {
-  if (!env.password) return true
-  const [scheme, b64] = (req.headers.authorization ?? '').split(' ')
-  if (scheme !== 'Basic' || !b64) return false
-  const given = Buffer.from(Buffer.from(b64, 'base64').toString().split(':').slice(1).join(':'))
-  const want = Buffer.from(env.password)
-  return given.length === want.length && timingSafeEqual(given, want)
-}
-
 const HOST_OK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|\d+\.\d+\.\d+\.\d+|\[[0-9a-f:]+\]|[\w-]+(\.[\w-]+)*\.ts\.net)$/i
 
 /**
@@ -176,7 +176,7 @@ const HOST_OK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|\d+\.\d+\.\d+\.\d+|\[[0-
  */
 function crossSiteProblem(req: IncomingMessage): string | null {
   const host = (req.headers.host ?? '').replace(/:\d+$/, '')
-  if (!env.password && !HOST_OK.test(host) && !env.allowedHosts.includes(host.toLowerCase())) return `host ${host} not allowed (set FACTORY_PASSWORD or FACTORY_ALLOWED_HOSTS)`
+  if (!auth.required() && !HOST_OK.test(host) && !env.allowedHosts.includes(host.toLowerCase())) return `host ${host} not allowed (set FACTORY_PASSWORD or FACTORY_ALLOWED_HOSTS)`
   const origin = req.headers.origin
   if (origin && origin !== 'null') {
     try {
@@ -203,16 +203,31 @@ export function createApp(): Server {
   })
 }
 
+/** The only API open to people who are not signed in. */
+async function authRoute(req: IncomingMessage, res: ServerResponse, path: string) {
+  try {
+    if (req.method === 'GET' && path === '/api/auth') return send(res, 200, auth.state(req))
+    if (req.method === 'POST' && path === '/api/auth/logout') return send(res, 200, auth.logout(req))
+    if (Number(req.headers['content-length'] ?? Infinity) > 4096) throw new HttpError(413, 'too large')
+    if (req.method === 'POST' && path === '/api/auth/setup') return send(res, 200, auth.setup(await readBody(req)))
+    if (req.method === 'POST' && path === '/api/auth/login') return send(res, 200, auth.login(await readBody(req)))
+    send(res, 404, { error: 'not found' })
+  } catch (e) {
+    if (!(e instanceof HttpError)) throw e
+    send(res, e.status, { error: e.message })
+  }
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse) {
   const problem = crossSiteProblem(req)
   if (problem) return send(res, 403, { error: problem })
-  if (!authorized(req)) {
-    res.writeHead(401, { 'www-authenticate': 'Basic realm="factory"' }).end()
-    return
-  }
   const url = new URL(req.url ?? '/', 'http://x')
-  if (url.pathname === '/api/events') return events(req, res)
+  // The UI's own files hold no data, and the login page needs them.
   if (!url.pathname.startsWith('/api/')) return serveStatic(url.pathname, res)
+  if (url.pathname === '/api/auth' || url.pathname.startsWith('/api/auth/')) return authRoute(req, res, url.pathname)
+  // No www-authenticate header: the UI has a login page, the browser's popup must not cover it.
+  if (!auth.authorized(req)) return send(res, 401, { error: 'Sign in first.' })
+  if (url.pathname === '/api/events') return events(req, res)
   for (const [method, re, h] of routes) {
     const m = req.method === method && url.pathname.match(re)
     if (!m) continue

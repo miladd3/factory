@@ -1,15 +1,17 @@
 // Entry point: load code intel, recover runs from before a restart, serve.
 import { createApp } from './app.ts'
+import * as auth from './auth.ts'
 import { env } from './env.ts'
 import { initCodeIntel } from './codeintel.ts'
 import * as pipeline from './pipeline.ts'
 
+auth.prepare()
 await initCodeIntel()
 pipeline.recover()
 setInterval(() => void pipeline.pollMerged(), env.prPollMs).unref()
 
 createApp().listen(env.port, env.host, () => {
   console.log(`factory on http://${env.host}:${env.port}  (data: ${env.dataDir})`)
-  if (!env.password && env.host !== '127.0.0.1' && env.host !== 'localhost')
+  if (!auth.required() && env.host !== '127.0.0.1' && env.host !== 'localhost')
     console.warn('[factory] listening beyond localhost without FACTORY_PASSWORD: put it behind Tailscale or set a password')
 })

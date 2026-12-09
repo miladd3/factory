@@ -37,21 +37,25 @@ and open **Review**, repository `data/demo/shop` (absolute path), branch `factor
 
 Development with hot reload: `npm run dev` (API on :4317, UI on :5173).
 
-## Run it in Docker
+## Run it on a server
+
+On a Linux server (Intel/AMD or ARM):
 
 ```bash
-docker build -t factory .
-docker run -d --name factory -p 4317:4317 \
-  -v factory-data:/data \
-  -v /home/you/code:/repos \
-  -e FACTORY_PASSWORD=choose-one \
-  factory
-# log the CLIs in once, inside the container (their login stays in the /data volume):
-docker exec -it factory claude auth login
-docker exec -it factory codex login --device-auth   # optional
+curl -fsSL https://raw.githubusercontent.com/miladd3/factory/main/install.sh | sh
 ```
 
-Repositories are added by their path inside the container (`/repos/project`). Worktrees live in `/data/worktrees`, so the paths git records for them are container paths: let the container own task branches while a task is running.
+It installs Docker if needed, starts Factory, offers Tailscale for private HTTPS access, and prints the address and a setup code. Open the address, enter the code, choose a password, then sign in to Claude, connect GitHub and pick a repository. Run it again to update; data is kept in the `factory-data` volume.
+
+To build from a checkout instead of downloading the image: `sh install.sh --build .`
+
+- **Where it listens**: with Tailscale, only there. On a private network, on port 4317 over plain HTTP. On a server with a public address, only on the server itself (use the printed `ssh -L` line). `FACTORY_BIND` overrides this. Cloud servers behind NAT look like a private network: keep the provider's firewall closed.
+- **Forgot the password**: `cd /opt/factory && sudo docker compose exec factory node server/reset-password.ts && sudo docker compose restart`, then read the new code with `sudo docker compose exec factory cat /data/setup-code`.
+- **codex** (optional): `cd /opt/factory && sudo docker compose exec factory codex login --device-auth`.
+- **More tools for your projects**: the image has Node, Python and a C compiler. For others, build an image `FROM factory:local` and install with `FACTORY_IMAGE=your-image sh install.sh`.
+- **Your own compose changes** go in `/opt/factory/compose.override.yaml`.
+- **Previews** don't work in the container yet: their ports are not published.
+- **Agents run as Factory's own user in the container**, so treat what it can read (including the saved GitHub token) as readable by agents. Give the token only the repositories Factory works on.
 
 ## Configuration
 
@@ -72,11 +76,13 @@ Server environment variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT`, `HOST` | `4317`, `127.0.0.1` | Where to listen |
-| `FACTORY_PASSWORD` | none | One password (HTTP basic auth, any user name). Without it, keep the server on localhost or behind Tailscale |
+| `FACTORY_PASSWORD` | none | One password, for the login page (or HTTP basic auth from scripts). Without it, keep the server on localhost or behind Tailscale |
+| `FACTORY_SETUP` | none (`1` in Docker) | Stay locked until the setup code is entered and a password chosen |
+| `FACTORY_REPOS` | `./data/repos` | Where repositories picked from GitHub are cloned |
 | `FACTORY_DATA_DIR` | `./data` | SQLite database and worktrees |
 | `FACTORY_MODEL_FAST` / `FACTORY_MODEL_SMART` | `haiku` / `sonnet` | claude models for labels/overview and for everything else |
 | `FACTORY_MODEL_CODEX` | codex default | codex model |
-| `GITHUB_TOKEN` | none | For PR review, push and PR creation (fine-grained token: contents and pull requests read/write) |
+| `GITHUB_TOKEN` | none | Instead of connecting GitHub on the welcome page. For PR review, push and PR creation (fine-grained token: contents and pull requests read/write) |
 | `FACTORY_ANTHROPIC_API_KEY` | none | Only for `on_limit: api_key`; passed to the `claude` CLI, never stored |
 | `FACTORY_NOTIFY_URL` | none | Webhook for pause/resume and "needs you" notifications (ntfy-compatible POST) |
 | `FACTORY_WINDOW_TOKENS` | none | Token budget of one plan window, used only when a CLI doesn't report its usage |
