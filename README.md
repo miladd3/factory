@@ -39,23 +39,31 @@ Development with hot reload: `npm run dev` (API on :4317, UI on :5173).
 
 ## Run it on a server
 
-On a Linux server (Intel/AMD or ARM):
+On a Linux server (Intel/AMD or ARM), either way:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/miladd3/factory/main/install.sh | sh
-```
+| | Docker (default) | Native |
+| --- | --- | --- |
+| Run as | root or a sudo user | a user made for Factory, without sudo or docker |
+| Command | `curl -fsSL https://raw.githubusercontent.com/miladd3/factory/main/install.sh \| sh` | `curl -fsSL https://raw.githubusercontent.com/miladd3/factory/main/install.sh \| sh -s -- --native` |
+| Agents are kept from the server by | the container | the user's own rights |
+| Tools agents can use | Node, Python, a C compiler (in the image) | whatever the server has |
+| Previews | not yet | yes |
+| Data | Docker volume `factory-data` | `~/.local/share/factory/data` |
 
-It installs Docker if needed, starts Factory, offers Tailscale for private HTTPS access, and prints the address and a setup code. Open the address, enter the code, choose a password, then sign in to Claude, connect GitHub and pick a repository. Run it again to update; data is kept in the `factory-data` volume.
+Both print the address and a setup code. Open the address, enter the code, choose a password, then sign in to Claude, connect GitHub and pick a repository. Run the same command again to update; data is kept.
+
+Docker installs Docker if needed and offers Tailscale for private HTTPS access. Native installs Node.js and the `claude` CLI into the user's home and runs Factory as a systemd user service (`systemctl --user status factory`, `journalctl --user -u factory -f`); it needs `git` and `curl`, and refuses to run as root or as a user in the `sudo`, `docker` or similar groups, because agents get that user's rights. Its settings are in `~/.config/factory/env` (`HOST`, `PORT`, and any variable from the table below).
 
 To build from a checkout instead of downloading the image: `sh install.sh --build .`
 
 - **Where it listens**: with Tailscale, only there. On a private network, on port 4317 over plain HTTP. On a server with a public address, only on the server itself (use the printed `ssh -L` line). `FACTORY_BIND` overrides this. Cloud servers behind NAT look like a private network: keep the provider's firewall closed.
-- **Forgot the password**: `cd /opt/factory && sudo docker compose exec factory node server/reset-password.ts && sudo docker compose restart`, then read the new code with `sudo docker compose exec factory cat /data/setup-code`.
+- **Forgot the password**: `cd /opt/factory && sudo docker compose exec factory node server/reset-password.ts && sudo docker compose restart`, then read the new code with `sudo docker compose exec factory cat /data/setup-code`. Native: `cd ~/.local/share/factory/app && FACTORY_DATA_DIR=../data ../node/bin/node server/reset-password.ts && systemctl --user restart factory`, code in `~/.local/share/factory/data/setup-code`.
+- **Uninstall native**: `systemctl --user disable --now factory`, then delete `~/.local/share/factory`, `~/.config/factory` and `~/.config/systemd/user/factory.service`.
 - **codex** (optional): `cd /opt/factory && sudo docker compose exec factory codex login --device-auth`.
 - **More tools for your projects**: the image has Node, Python and a C compiler. For others, build an image `FROM factory:local` and install with `FACTORY_IMAGE=your-image sh install.sh`.
 - **Your own compose changes** go in `/opt/factory/compose.override.yaml`.
-- **Previews** don't work in the container yet: their ports are not published.
-- **Agents run as Factory's own user in the container**, so treat what it can read (including the saved GitHub token) as readable by agents. Give the token only the repositories Factory works on.
+- **Previews** don't work in Docker yet: their ports are not published.
+- **Agents run as the same user as Factory** (in the container, or the native user), so treat what it can read (including the saved GitHub token) as readable by agents. Give the token only the repositories Factory works on.
 
 ## Configuration
 
