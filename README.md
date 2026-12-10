@@ -147,4 +147,6 @@ cd /path/to/factory && GITHUB_TOKEN=github_pat_... npm run factory
 
 ## Layout
 
+See the [architecture page](docs/architecture.html) for diagrams of the system.
+
 `server/` (Node, `node:http`, `node:sqlite`, TypeScript run directly), `web/` (Vue 3 + Vite + CodeMirror 6), `shared/types.ts`, `test/` (unit and API tests, fakes), `e2e/` (Playwright), `docs/notes/` (decisions and surprises, one per file), `prototype/` (the earlier M1 prototype, kept for reference).

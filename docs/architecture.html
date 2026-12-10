@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factory architecture</title>
+<style>
+:root{--bg:#f7f8fa;--fg:#1c2330;--mut:#5d6778;--card:#fff;--line:#d8dde6;--acc:#3b6fd4;--ok:#2e8b57;--warn:#c9821a;--bad:#c0392b}
+@media(prefers-color-scheme:dark){:root{--bg:#12161d;--fg:#e4e8ef;--mut:#9aa4b5;--card:#1a2029;--line:#2e3644;--acc:#7aa2f7}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,sans-serif}
+main{max-width:980px;margin:0 auto;padding:16px}
+h1{font-size:1.7rem;margin:.4em 0}h2{margin-top:2em;font-size:1.25rem;border-bottom:1px solid var(--line);padding-bottom:.2em}
+p,li{max-width:70ch}code{font:.9em ui-monospace,monospace;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:0 .25em;overflow-wrap:anywhere}
+.diagram{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;overflow-x:auto;max-width:100%}
+.diagram svg{display:block;height:auto;max-width:none}
+.diagram.fit svg{max-width:100%;width:100%}
+figcaption{color:var(--mut);font-size:.9rem;margin-top:6px}figure{margin:1em 0}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .cap{fill:var(--mut);font-size:11px;text-transform:uppercase}
+svg .box rect,svg .node rect{fill:var(--card);stroke:var(--acc);stroke-width:1.5}
+svg .node.agent rect{stroke:var(--ok)}svg .box.db rect{stroke:var(--warn)}svg .box.ext rect{stroke:var(--mut);stroke-dasharray:4 3}
+svg .gate rect{fill:var(--card);stroke:var(--warn);stroke-width:2}svg .fail rect{stroke:var(--bad)}
+svg .edge{fill:none;stroke:#8a94a6;stroke-width:1;opacity:.55}svg .flow{fill:none;stroke:#8a94a6;stroke-width:1.5}
+svg .lbl{fill:var(--mut);font-size:10.5px}
+table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{border-top:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
+.tblwrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>Factory architecture</h1>
+<p>Factory turns a task prompt into a reviewed, merged change. A browser UI talks to one Node server; the server runs AI agent CLIs (<code>claude</code>, <code>codex</code>) inside per-task git worktrees, stores state in SQLite, and gates the result behind a spec approval, a code review and a merge. Everything below is drawn from the real code layout under <code>server/</code>, <code>web/</code> and <code>shared/</code>.</p>
+
+<h2>1. System overview</h2>
+<figure><div class="diagram fit">
+<svg viewBox="0 0 760 330" role="img" aria-label="System overview">
+<defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a94a6"/></marker></defs>
+<g class="box"><rect x="20" y="130" width="130" height="60" rx="8"/><text x="85" y="157" text-anchor="middle">Browser UI</text><text class="lbl" x="85" y="173" text-anchor="middle">Vue 3 + Vite</text></g>
+<g class="box"><rect x="230" y="110" width="170" height="100" rx="8"/><text x="315" y="145" text-anchor="middle">Factory server</text><text class="lbl" x="315" y="162" text-anchor="middle">node:http, server/*.ts</text><text class="lbl" x="315" y="178" text-anchor="middle">REST + SSE, pipeline</text></g>
+<g class="box db"><rect x="230" y="260" width="170" height="50" rx="8"/><text x="315" y="290" text-anchor="middle">SQLite (node:sqlite)</text></g>
+<g class="box"><rect x="500" y="20" width="120" height="50" rx="8"/><text x="560" y="50" text-anchor="middle">claude CLI</text></g>
+<g class="box"><rect x="500" y="90" width="120" height="50" rx="8"/><text x="560" y="120" text-anchor="middle">codex CLI</text></g>
+<g class="box"><rect x="500" y="180" width="150" height="50" rx="8"/><text x="575" y="203" text-anchor="middle">git worktrees</text><text class="lbl" x="575" y="219" text-anchor="middle">one branch per task</text></g>
+<g class="box ext"><rect x="500" y="260" width="120" height="50" rx="8"/><text x="560" y="290" text-anchor="middle">GitHub</text></g>
+<path class="flow" marker-end="url(#a1)" d="M150 160H230"/><path class="flow" marker-end="url(#a1)" d="M230 175H150"/>
+<text class="lbl" x="190" y="152" text-anchor="middle">API</text><text class="lbl" x="190" y="190" text-anchor="middle">SSE</text>
+<path class="flow" marker-end="url(#a1)" d="M400 125L500 50"/><path class="flow" marker-end="url(#a1)" d="M400 140L500 115"/>
+<path class="flow" marker-end="url(#a1)" d="M400 185L500 200"/><path class="flow" marker-end="url(#a1)" d="M315 210V260"/>
+<path class="flow" marker-end="url(#a1)" d="M400 200L500 275"/>
+<path class="flow" marker-end="url(#a1)" d="M560 70V180" stroke-dasharray="4 3"/>
+<text class="lbl" x="566" y="150">edit files in</text>
+<text class="lbl" x="420" y="262">PRs, merge</text>
+</svg></div>
+<figcaption>The server spawns agent CLIs with their working directory set to the task's worktree. SQLite holds repos, tasks, specs, runs, reviews and usage. GitHub is optional: without it Factory merges locally.</figcaption></figure>
+
+<h2>2. Server modules</h2>
+<p>Every file in <code>server/</code> and <code>server/agents/</code> is a node; an arrow <em>A → B</em> means A imports B (type-only imports included). Agent modules are outlined in green. Scroll the diagram sideways on small screens. Hover a node for its role.</p>
+<figure><div class="diagram" tabindex="0">
+<svg viewBox="0 0 1870 454" width="1870" role="img" aria-label="Server module dependency map"><defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a94a6"/></marker></defs>
+<text class="cap" x="20" y="24">entry points</text>
+<text class="cap" x="230" y="24">layer 8</text>
+<text class="cap" x="440" y="24">layer 7</text>
+<text class="cap" x="650" y="24">layer 6</text>
+<text class="cap" x="860" y="24">layer 5</text>
+<text class="cap" x="1070" y="24">layer 4</text>
+<text class="cap" x="1280" y="24">layer 3</text>
+<text class="cap" x="1490" y="24">layer 2</text>
+<text class="cap" x="1700" y="24">leaf modules</text>
+<path class="edge" data-from="app" data-to="auth" d="M380 67 C725 67 725 67 1070 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="connect" d="M380 67 C515 67 515 67 650 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="review" d="M380 67 C515 67 515 115 650 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="repos" d="M380 67 C830 67 830 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="pipeline" d="M380 67 C410 67 410 67 440 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="preview" d="M380 67 C725 67 725 163 1070 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="usage" d="M380 67 C830 67 830 115 1280 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="queue" d="M380 67 C725 67 725 211 1070 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="agents/index" d="M380 67 C620 67 620 67 860 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="events" d="M380 67 C935 67 935 211 1490 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="env" d="M380 67 C1040 67 1040 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="app" data-to="agents/types" d="M380 67 C1040 67 1040 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="auth" data-to="db" d="M1220 67 C1355 67 1355 163 1490 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="auth" data-to="env" d="M1220 67 C1460 67 1460 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="auth" data-to="repos" d="M1220 67 C1250 67 1250 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="git" d="M800 67 C1250 67 1250 403 1700 403" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="repos" d="M800 67 C1040 67 1040 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="env" d="M800 67 C1250 67 1250 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="childenv" d="M800 67 C1250 67 1250 211 1700 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="github" d="M800 67 C935 67 935 115 1070 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="connect" data-to="agents/index" d="M800 67 C830 67 830 67 860 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="db" data-to="env" d="M1640 163 C1670 163 1670 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="events" data-to="env" d="M1640 211 C1670 211 1670 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="github" data-to="env" d="M1220 115 C1460 115 1460 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="github" data-to="repos" d="M1220 115 C1250 115 1250 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="main" data-to="app" d="M170 67 C200 67 200 67 230 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="main" data-to="auth" d="M170 67 C620 67 620 67 1070 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="main" data-to="env" d="M170 67 C935 67 935 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="main" data-to="codeintel" d="M170 67 C935 67 935 259 1700 259" marker-end="url(#arr)"/>
+<path class="edge" data-from="main" data-to="pipeline" d="M170 67 C305 67 305 67 440 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="db" d="M590 67 C1040 67 1040 163 1490 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="git" d="M590 67 C1145 67 1145 403 1700 403" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="repos" d="M590 67 C935 67 935 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="review" d="M590 67 C620 67 620 115 650 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="usage" d="M590 67 C935 67 935 115 1280 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="preview" d="M590 67 C830 67 830 163 1070 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="connect" d="M590 67 C620 67 620 67 650 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="env" d="M590 67 C1145 67 1145 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="events" d="M590 67 C1040 67 1040 211 1490 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="config" d="M590 67 C1145 67 1145 307 1700 307" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="queue" d="M590 67 C830 67 830 211 1070 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="childenv" d="M590 67 C1145 67 1145 211 1700 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="agents/index" d="M590 67 C725 67 725 67 860 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="agents/types" d="M590 67 C1145 67 1145 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="pipeline" data-to="github" d="M590 67 C830 67 830 115 1070 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="preview" data-to="git" d="M1220 163 C1460 163 1460 403 1700 403" marker-end="url(#arr)"/>
+<path class="edge" data-from="preview" data-to="repos" d="M1220 163 C1250 163 1250 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="preview" data-to="env" d="M1220 163 C1460 163 1460 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="preview" data-to="events" d="M1220 163 C1355 163 1355 211 1490 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="preview" data-to="childenv" d="M1220 163 C1460 163 1460 211 1700 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="queue" data-to="usage" d="M1220 211 C1250 211 1250 115 1280 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="queue" data-to="env" d="M1220 211 C1460 211 1460 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="queue" data-to="events" d="M1220 211 C1355 211 1355 211 1490 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="queue" data-to="agents/types" d="M1220 211 C1460 211 1460 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="repos" data-to="db" d="M1430 67 C1460 67 1460 163 1490 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="repos" data-to="git" d="M1430 67 C1565 67 1565 403 1700 403" marker-end="url(#arr)"/>
+<path class="edge" data-from="repos" data-to="config" d="M1430 67 C1565 67 1565 307 1700 307" marker-end="url(#arr)"/>
+<path class="edge" data-from="reset-password" data-to="auth" d="M1010 115 C1040 115 1040 67 1070 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="git" d="M800 115 C1250 115 1250 403 1700 403" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="db" d="M800 115 C1145 115 1145 163 1490 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="repos" d="M800 115 C1040 115 1040 67 1280 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="env" d="M800 115 C1250 115 1250 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="config" d="M800 115 C1250 115 1250 307 1700 307" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="codeintel" d="M800 115 C1250 115 1250 259 1700 259" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="agents/index" d="M800 115 C830 115 830 67 860 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="queue" d="M800 115 C935 115 935 211 1070 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="agents/types" d="M800 115 C1250 115 1250 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="review" data-to="github" d="M800 115 C935 115 935 115 1070 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="usage" data-to="db" d="M1430 115 C1460 115 1460 163 1490 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="usage" data-to="env" d="M1430 115 C1565 115 1565 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="usage" data-to="events" d="M1430 115 C1460 115 1460 211 1490 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="usage" data-to="agents/limits" d="M1430 115 C1565 115 1565 67 1700 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="usage" data-to="agents/types" d="M1430 115 C1565 115 1565 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/claude" data-to="env" d="M1640 67 C1670 67 1670 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/claude" data-to="childenv" d="M1640 67 C1670 67 1670 211 1700 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/claude" data-to="agents/schema" d="M1640 67 C1670 67 1670 115 1700 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/claude" data-to="agents/limits" d="M1640 67 C1670 67 1670 67 1700 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/claude" data-to="agents/types" d="M1640 67 C1670 67 1670 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/codex" data-to="env" d="M1640 115 C1670 115 1670 355 1700 355" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/codex" data-to="childenv" d="M1640 115 C1670 115 1670 211 1700 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/codex" data-to="agents/schema" d="M1640 115 C1670 115 1670 115 1700 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/codex" data-to="agents/limits" d="M1640 115 C1670 115 1670 67 1700 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/codex" data-to="agents/types" d="M1640 115 C1670 115 1670 163 1700 163" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/index" data-to="agents/claude" d="M1010 67 C1250 67 1250 67 1490 67" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/index" data-to="agents/codex" d="M1010 67 C1250 67 1250 115 1490 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/index" data-to="usage" d="M1010 67 C1145 67 1145 115 1280 115" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/index" data-to="queue" d="M1010 67 C1040 67 1040 211 1070 211" marker-end="url(#arr)"/>
+<path class="edge" data-from="agents/index" data-to="agents/types" d="M1010 67 C1355 67 1355 163 1700 163" marker-end="url(#arr)"/>
+<g class="node" data-module="app"><title>node:http router: REST API and SSE, serves web/dist</title><rect x="230" y="50" width="150" height="34" rx="6"/><text x="305" y="71" text-anchor="middle">app.ts</text></g>
+<g class="node" data-module="auth"><title>Password, setup code and session cookies</title><rect x="1070" y="50" width="150" height="34" rx="6"/><text x="1145" y="71" text-anchor="middle">auth.ts</text></g>
+<g class="node" data-module="childenv"><title>Safe environment for child processes</title><rect x="1700" y="194" width="150" height="34" rx="6"/><text x="1775" y="215" text-anchor="middle">childenv.ts</text></g>
+<g class="node" data-module="codeintel"><title>Tree-sitter symbol extraction for review hovers</title><rect x="1700" y="242" width="150" height="34" rx="6"/><text x="1775" y="263" text-anchor="middle">codeintel.ts</text></g>
+<g class="node" data-module="config"><title>factory.yaml parsing, validation, file classification</title><rect x="1700" y="290" width="150" height="34" rx="6"/><text x="1775" y="311" text-anchor="middle">config.ts</text></g>
+<g class="node" data-module="connect"><title>GitHub and agent CLI connection status and login</title><rect x="650" y="50" width="150" height="34" rx="6"/><text x="725" y="71" text-anchor="middle">connect.ts</text></g>
+<g class="node" data-module="db"><title>SQLite schema and the only SQL access</title><rect x="1490" y="146" width="150" height="34" rx="6"/><text x="1565" y="167" text-anchor="middle">db.ts</text></g>
+<g class="node" data-module="env"><title>Environment variables and data paths</title><rect x="1700" y="338" width="150" height="34" rx="6"/><text x="1775" y="359" text-anchor="middle">env.ts</text></g>
+<g class="node" data-module="events"><title>Server-sent event bus and notifications</title><rect x="1490" y="194" width="150" height="34" rx="6"/><text x="1565" y="215" text-anchor="middle">events.ts</text></g>
+<g class="node" data-module="git"><title>git CLI wrapper: worktrees, diffs, status</title><rect x="1700" y="386" width="150" height="34" rx="6"/><text x="1775" y="407" text-anchor="middle">git.ts</text></g>
+<g class="node" data-module="github"><title>GitHub host: PRs, merge, repo listing</title><rect x="1070" y="98" width="150" height="34" rx="6"/><text x="1145" y="119" text-anchor="middle">github.ts</text></g>
+<g class="node" data-module="main"><title>Entry point: starts HTTP server, code intel, resumes pipeline</title><rect x="20" y="50" width="150" height="34" rx="6"/><text x="95" y="71" text-anchor="middle">main.ts</text></g>
+<g class="node" data-module="pipeline"><title>Task state machine: spec, implement, verify, merge</title><rect x="440" y="50" width="150" height="34" rx="6"/><text x="515" y="71" text-anchor="middle">pipeline.ts</text></g>
+<g class="node" data-module="preview"><title>Starts and stops dev-server previews of a worktree</title><rect x="1070" y="146" width="150" height="34" rx="6"/><text x="1145" y="167" text-anchor="middle">preview.ts</text></g>
+<g class="node" data-module="queue"><title>Schedules agent runs, pauses on plan limits</title><rect x="1070" y="194" width="150" height="34" rx="6"/><text x="1145" y="215" text-anchor="middle">queue.ts</text></g>
+<g class="node" data-module="repos"><title>Repo registry and factory.yaml storage; HttpError</title><rect x="1280" y="50" width="150" height="34" rx="6"/><text x="1355" y="71" text-anchor="middle">repos.ts</text></g>
+<g class="node" data-module="reset-password"><title>CLI script to reset the login password</title><rect x="860" y="98" width="150" height="34" rx="6"/><text x="935" y="119" text-anchor="middle">reset-password.ts</text></g>
+<g class="node" data-module="review"><title>Review sessions, AI file labels and importance</title><rect x="650" y="98" width="150" height="34" rx="6"/><text x="725" y="119" text-anchor="middle">review.ts</text></g>
+<g class="node" data-module="usage"><title>Plan-limit usage tracking and backoff</title><rect x="1280" y="98" width="150" height="34" rx="6"/><text x="1355" y="119" text-anchor="middle">usage.ts</text></g>
+<g class="node agent" data-module="agents/claude"><title>Runs the claude CLI as a provider</title><rect x="1490" y="50" width="150" height="34" rx="6"/><text x="1565" y="71" text-anchor="middle">agents/claude.ts</text></g>
+<g class="node agent" data-module="agents/codex"><title>Runs the codex CLI as a provider</title><rect x="1490" y="98" width="150" height="34" rx="6"/><text x="1565" y="119" text-anchor="middle">agents/codex.ts</text></g>
+<g class="node agent" data-module="agents/index"><title>Provider registry and queued interactive calls</title><rect x="860" y="50" width="150" height="34" rx="6"/><text x="935" y="71" text-anchor="middle">agents/index.ts</text></g>
+<g class="node agent" data-module="agents/limits"><title>Detects limit messages and parses reset times</title><rect x="1700" y="50" width="150" height="34" rx="6"/><text x="1775" y="71" text-anchor="middle">agents/limits.ts</text></g>
+<g class="node agent" data-module="agents/schema"><title>Makes JSON schemas strict for agent output</title><rect x="1700" y="98" width="150" height="34" rx="6"/><text x="1775" y="119" text-anchor="middle">agents/schema.ts</text></g>
+<g class="node agent" data-module="agents/types"><title>Provider interface, AgentRequest, LimitError</title><rect x="1700" y="146" width="150" height="34" rx="6"/><text x="1775" y="167" text-anchor="middle">agents/types.ts</text></g>
+</svg>
+</div><figcaption>Generated from the imports in the code; <code>test/architecture-doc.test.ts</code> fails if it drifts.</figcaption></figure>
+<div class="tblwrap"><table><thead><tr><th>Module</th><th>Role</th></tr></thead><tbody>
+<tr data-module-row="app"><td><code>server/app.ts</code></td><td>node:http router: REST API and SSE, serves web/dist</td></tr>
+<tr data-module-row="auth"><td><code>server/auth.ts</code></td><td>Password, setup code and session cookies</td></tr>
+<tr data-module-row="childenv"><td><code>server/childenv.ts</code></td><td>Safe environment for child processes</td></tr>
+<tr data-module-row="codeintel"><td><code>server/codeintel.ts</code></td><td>Tree-sitter symbol extraction for review hovers</td></tr>
+<tr data-module-row="config"><td><code>server/config.ts</code></td><td>factory.yaml parsing, validation, file classification</td></tr>
+<tr data-module-row="connect"><td><code>server/connect.ts</code></td><td>GitHub and agent CLI connection status and login</td></tr>
+<tr data-module-row="db"><td><code>server/db.ts</code></td><td>SQLite schema and the only SQL access</td></tr>
+<tr data-module-row="env"><td><code>server/env.ts</code></td><td>Environment variables and data paths</td></tr>
+<tr data-module-row="events"><td><code>server/events.ts</code></td><td>Server-sent event bus and notifications</td></tr>
+<tr data-module-row="git"><td><code>server/git.ts</code></td><td>git CLI wrapper: worktrees, diffs, status</td></tr>
+<tr data-module-row="github"><td><code>server/github.ts</code></td><td>GitHub host: PRs, merge, repo listing</td></tr>
+<tr data-module-row="main"><td><code>server/main.ts</code></td><td>Entry point: starts HTTP server, code intel, resumes pipeline</td></tr>
+<tr data-module-row="pipeline"><td><code>server/pipeline.ts</code></td><td>Task state machine: spec, implement, verify, merge</td></tr>
+<tr data-module-row="preview"><td><code>server/preview.ts</code></td><td>Starts and stops dev-server previews of a worktree</td></tr>
+<tr data-module-row="queue"><td><code>server/queue.ts</code></td><td>Schedules agent runs, pauses on plan limits</td></tr>
+<tr data-module-row="repos"><td><code>server/repos.ts</code></td><td>Repo registry and factory.yaml storage; HttpError</td></tr>
+<tr data-module-row="reset-password"><td><code>server/reset-password.ts</code></td><td>CLI script to reset the login password</td></tr>
+<tr data-module-row="review"><td><code>server/review.ts</code></td><td>Review sessions, AI file labels and importance</td></tr>
+<tr data-module-row="usage"><td><code>server/usage.ts</code></td><td>Plan-limit usage tracking and backoff</td></tr>
+<tr data-module-row="agents/claude"><td><code>server/agents/claude.ts</code></td><td>Runs the claude CLI as a provider</td></tr>
+<tr data-module-row="agents/codex"><td><code>server/agents/codex.ts</code></td><td>Runs the codex CLI as a provider</td></tr>
+<tr data-module-row="agents/index"><td><code>server/agents/index.ts</code></td><td>Provider registry and queued interactive calls</td></tr>
+<tr data-module-row="agents/limits"><td><code>server/agents/limits.ts</code></td><td>Detects limit messages and parses reset times</td></tr>
+<tr data-module-row="agents/schema"><td><code>server/agents/schema.ts</code></td><td>Makes JSON schemas strict for agent output</td></tr>
+<tr data-module-row="agents/types"><td><code>server/agents/types.ts</code></td><td>Provider interface, AgentRequest, LimitError</td></tr>
+</tbody></table></div>
+
+<h2>3. Task pipeline</h2>
+<p>A task moves through states defined in <code>shared/types.ts</code> and driven by <code>server/pipeline.ts</code>. Three human gates (amber) sit between AI stages. When an agent hits its plan limit, the run goes to <code>waiting_limit</code>; <code>queue.ts</code> and <code>usage.ts</code> wait for the reset time and then resume the run automatically.</p>
+<figure><div class="diagram"><svg viewBox="0 0 900 330" width="900" role="img" aria-label="Task pipeline state flow">
+<defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a94a6"/></marker></defs>
+<g class="box"><rect x="10" y="40" width="90" height="40" rx="6"/><text x="55" y="64" text-anchor="middle">backlog</text></g>
+<g class="box"><rect x="130" y="40" width="90" height="40" rx="6"/><text x="175" y="64" text-anchor="middle">speccing</text></g>
+<g class="gate"><rect x="250" y="32" width="130" height="56" rx="6"/><text x="315" y="56" text-anchor="middle">awaiting_spec</text><text x="315" y="72" text-anchor="middle">_approval · GATE 1</text></g>
+<g class="box"><rect x="410" y="40" width="110" height="40" rx="6"/><text x="465" y="64" text-anchor="middle">implementing</text></g>
+<g class="box"><rect x="550" y="40" width="90" height="40" rx="6"/><text x="595" y="64" text-anchor="middle">verifying</text></g>
+<g class="gate"><rect x="670" y="32" width="130" height="56" rx="6"/><text x="735" y="56" text-anchor="middle">awaiting_review</text><text x="735" y="72" text-anchor="middle">GATE 2 · code review</text></g>
+<g class="gate"><rect x="670" y="150" width="130" height="56" rx="6"/><text x="735" y="174" text-anchor="middle">ready_to_merge</text><text x="735" y="190" text-anchor="middle">GATE 3 · merge</text></g>
+<g class="box"><rect x="690" y="260" width="90" height="40" rx="6"/><text x="735" y="284" text-anchor="middle">done</text></g>
+<g class="box"><rect x="410" y="150" width="110" height="40" rx="6"/><text x="465" y="174" text-anchor="middle">blocked</text><text class="lbl" x="465" y="204" text-anchor="middle">agent asks a question</text></g>
+<g class="fail"><g class="box"><rect x="250" y="150" width="110" height="40" rx="6"/><text x="305" y="174" text-anchor="middle">failed</text></g></g>
+<g class="box"><rect x="380" y="250" width="260" height="50" rx="8"/><text x="510" y="271" text-anchor="middle">run: waiting_limit</text><text class="lbl" x="510" y="288" text-anchor="middle">plan limit hit → pause → resume at reset</text></g>
+<g class="flow" marker-end="url(#a3)"></g>
+<path class="flow" marker-end="url(#a3)" d="M100 60H130"/><path class="flow" marker-end="url(#a3)" d="M220 60H250"/><path class="flow" marker-end="url(#a3)" d="M380 60H410"/>
+<path class="flow" marker-end="url(#a3)" d="M520 60H550"/><path class="flow" marker-end="url(#a3)" d="M640 60H670"/>
+<path class="flow" marker-end="url(#a3)" d="M735 88V150"/><text class="lbl" x="742" y="125">approve</text>
+<path class="flow" marker-end="url(#a3)" d="M735 206V260"/><text class="lbl" x="742" y="240">merge</text>
+<path class="flow" marker-end="url(#a3)" d="M670 50C620 0 500 0 465 40" stroke-dasharray="4 3"/><text class="lbl" x="560" y="14" text-anchor="middle">request changes</text>
+<path class="flow" marker-end="url(#a3)" d="M315 88V150" stroke-dasharray="4 3"/><text class="lbl" x="322" y="125">errors</text>
+<path class="flow" marker-end="url(#a3)" d="M465 80V150" stroke-dasharray="4 3"/>
+<path class="flow" marker-end="url(#a3)" d="M465 250V190" stroke-dasharray="4 3"/>
+<path class="flow" marker-end="url(#a3)" d="M300 190C300 230 330 275 380 275" stroke-dasharray="4 3"/>
+</svg></div><figcaption>Dashed arrows are the non-happy paths: change requests, failures (retry restarts the failed stage), questions to the human, and the limit pause on any AI stage.</figcaption></figure>
+
+<h2>4. Request and data flow: prompt to merge</h2>
+<figure><div class="diagram"><svg viewBox="0 0 900 360" width="900" role="img" aria-label="Sequence from prompt to merge">
+<defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a94a6"/></marker></defs>
+<g class="box"><rect x="10" y="10" width="110" height="30" rx="6"/><text x="65" y="30" text-anchor="middle">Browser</text></g>
+<g class="box"><rect x="190" y="10" width="110" height="30" rx="6"/><text x="245" y="30" text-anchor="middle">app.ts</text></g>
+<g class="box"><rect x="370" y="10" width="110" height="30" rx="6"/><text x="425" y="30" text-anchor="middle">pipeline.ts</text></g>
+<g class="box"><rect x="550" y="10" width="110" height="30" rx="6"/><text x="605" y="30" text-anchor="middle">agent CLI</text></g>
+<g class="box"><rect x="730" y="10" width="140" height="30" rx="6"/><text x="800" y="30" text-anchor="middle">git / GitHub</text></g>
+<path d="M65 40V350M245 40V350M425 40V350M605 40V350M800 40V350" stroke="#8a94a6" stroke-dasharray="3 4" fill="none"/>
+<path class="flow" marker-end="url(#a4)" d="M65 65H245"/><text class="lbl" x="75" y="60">1 POST task (prompt)</text>
+<path class="flow" marker-end="url(#a4)" d="M245 85H425"/><text class="lbl" x="255" y="80">2 create task row in SQLite</text>
+<path class="flow" marker-end="url(#a4)" d="M425 110H605"/><text class="lbl" x="435" y="105">3 queue.schedule → spec run</text>
+<path class="flow" marker-end="url(#a4)" d="M605 130H65"/><text class="lbl" x="75" y="125">4 spec + touch map streamed over SSE</text>
+<path class="flow" marker-end="url(#a4)" d="M65 155H425"/><text class="lbl" x="75" y="150">5 human approves (gate 1)</text>
+<path class="flow" marker-end="url(#a4)" d="M425 180H800"/><text class="lbl" x="435" y="175">6 git worktree add, branch per task</text>
+<path class="flow" marker-end="url(#a4)" d="M425 205H605"/><text class="lbl" x="435" y="200">7 implement run in the worktree</text>
+<path class="flow" marker-end="url(#a4)" d="M425 230H605"/><text class="lbl" x="435" y="225">8 verify run, locked paths reverted</text>
+<path class="flow" marker-end="url(#a4)" d="M425 255H65"/><text class="lbl" x="75" y="250">9 review ready; diff, labels, file classes</text>
+<path class="flow" marker-end="url(#a4)" d="M65 280H425"/><text class="lbl" x="75" y="275">10 human approves (gate 2)</text>
+<path class="flow" marker-end="url(#a4)" d="M425 305H800"/><text class="lbl" x="435" y="300">11 push, open PR (or local merge)</text>
+<path class="flow" marker-end="url(#a4)" d="M65 335H800"/><text class="lbl" x="75" y="330">12 Merge (gate 3) → done</text>
+</svg></div><figcaption>Every state change is written to SQLite first, then published through <code>events.ts</code> so the UI updates without polling.</figcaption></figure>
+
+<h2>5. Web UI</h2>
+<p><code>web/</code> is a Vue 3 single-page app built with Vite (<code>npm run build</code> → <code>web/dist</code>, served by <code>app.ts</code>). CodeMirror 6 renders code in the review.</p>
+<ul>
+<li><b>views/</b> — route pages: Board, Home, Login, Welcome, Settings, Task, Review, ReviewStart, Preview; routed in <code>router/index.ts</code>.</li>
+<li><b>components/</b> — presentational and panel pieces such as TaskComposer, TaskThread, SpecEditor, FileList, CodeView, RunLog, UsageMeter, ConfigForm.</li>
+<li><b>composables/</b> — <code>useXxx</code> modules holding state and API calls: useTasks, useTask, useReview, useRepos, useAuth, useUsage, usePreview, useAsk, useServerEvents (the SSE subscription that keeps the rest live).</li>
+<li><b>lib/</b> — plain helpers: http, events, format, markdown, editor, session, notify, spec.</li>
+<li><b>shared/types.ts</b> — types used by both the UI and the server.</li>
+</ul>
+
+<h2>6. Deployment</h2>
+<ul>
+<li><b>Docker</b> — the <code>Dockerfile</code> builds the UI, then ships the server with git, <code>claude</code> and <code>codex</code> CLIs on <code>node:slim</code>. Data lives in the <code>/data</code> volume; first run is locked until the setup code is entered. Default <code>install.sh</code> uses this path.</li>
+<li><b>Native</b> — <code>install.sh --native</code> runs Factory as a plain, non-root user with no Docker; agents get that user's rights, so use a dedicated user. Start with <code>npm run factory</code> (build, then <code>node server/main.ts</code>).</li>
+</ul>
+</main>
+</body>
+</html>
