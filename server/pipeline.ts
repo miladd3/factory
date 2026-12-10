@@ -50,10 +50,17 @@ const toTask = (r: TaskRow): Task => ({
   pr: r.pr_number ? { number: r.pr_number, url: r.pr_url ?? '' } : undefined, reviewKey: r.review_key ?? undefined,
   parentId: r.parent_id ?? undefined, createdAt: r.created_at, updatedAt: r.updated_at,
 })
+function lastActivity(runId: number): Pick<Run, 'lastActivity' | 'lastActivityAt'> {
+  const at = db.get<{ at: string }>('SELECT at FROM run_events WHERE run_id = ? ORDER BY id DESC LIMIT 1', runId)?.at
+  const tool = db.get<{ text: string }>("SELECT text FROM run_events WHERE run_id = ? AND kind = 'tool' ORDER BY id DESC LIMIT 1", runId)?.text
+  return { lastActivity: tool, lastActivityAt: at }
+}
+
 const toRun = (r: RunRow): Run => ({
   id: r.id, taskId: r.task_id, stage: r.stage, agent: r.agent, status: r.status, sessionId: r.session_id ?? undefined,
   tokens: r.tokens, costUsd: r.cost_usd, attempt: r.attempt, resumeAt: r.resume_at ?? undefined, error: r.error ?? undefined,
   startedAt: r.started_at, finishedAt: r.finished_at ?? undefined,
+  ...(r.status === 'running' ? lastActivity(r.id) : {}),
 })
 
 function taskRow(id: number): TaskRow {
@@ -730,7 +737,7 @@ Write the spec:
   const wt = await ensureWorktree(t, repoPath, cfg)
   return {
     cwd: wt, tools: 'edit', schema: IMPLEMENT_SCHEMA,
-    system: 'You implement an approved spec in a git worktree on its own branch. Stay inside the worktree. Do not commit, push or switch branches: Factory commits your changes. Never change paths the spec lists as locked by the human; Factory reverts such changes. If something blocks you that only the human can decide, stop and ask one clear question.',
+    system: 'You implement an approved spec in a git worktree on its own branch. Stay inside the worktree. Do not commit, push or switch branches: Factory commits your changes. Never change paths the spec lists as locked by the human; Factory reverts such changes. If something blocks you that only the human can decide, stop and ask one clear question. Before your final answer, stop anything you started in the background (test runs, dev servers, wait loops).',
     prompt: `${specText(t.id) ?? `Task: ${t.title}\n${t.body}`}${fb}
 
 Implement it. Run the project's tests if there are any.${cfg.verify.commands.length ? ` Factory will run these checks afterwards: ${cfg.verify.commands.join('; ')}.` : ''}

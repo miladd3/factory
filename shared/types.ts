@@ -289,6 +289,9 @@ export interface Run {
   error?: string
   startedAt: string
   finishedAt?: string
+  /** While running: the agent's latest step ("Bash npm test") and when anything last happened. */
+  lastActivity?: string
+  lastActivityAt?: string
 }
 
 export interface RunEvent {

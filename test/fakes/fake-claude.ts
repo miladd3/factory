@@ -4,13 +4,15 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, matchesGlob } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 
 export type Kind = 'spec' | 'implement' | 'review' | 'overview' | 'labels' | 'flow' | 'ask'
 export interface Step {
   kind: Kind
   /** Apply only to the nth call of this kind (1-based). Omit for every call. */
   nth?: number
-  action?: 'limit' | 'error' | 'question' | 'fail_review' | 'empty'
+  /** linger: after the answer, stay alive with a child holding the output open (a forgotten background command). */
+  action?: 'limit' | 'error' | 'question' | 'fail_review' | 'empty' | 'linger'
   /** For limit: reset this many ms from now (omit to give no reset time). */
   resetInMs?: number
   /** For implement: files to write (path → content). */
@@ -178,3 +180,8 @@ if (data !== undefined) text = JSON.stringify(data)
 out({ type: 'assistant', message: { content: [{ type: 'text', text }] }, session_id: session })
 out({ type: 'result', subtype: 'success', is_error: false, result: text, structured_output: data, session_id: session,
   usage: { input_tokens: 100, output_tokens: 50 }, total_cost_usd: 0.01 })
+if (step.action === 'linger') {
+  const child = spawn('sleep', ['600'], { stdio: ['ignore', 'inherit', 'inherit'] })
+  writeFileSync(join(dir, 'linger.pid'), `${process.pid} ${child.pid}`)
+  setInterval(() => {}, 1000)
+}

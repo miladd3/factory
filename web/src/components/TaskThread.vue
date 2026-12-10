@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import RunLog from './RunLog.vue'
 import VerifyPanel from './VerifyPanel.vue'
 import { EFFECT_LABEL, clock } from '@/lib/format'
@@ -11,8 +11,8 @@ import type { Approval, Run, RunEvent, RunStage } from '@shared/types'
 /** The task as one conversation: what the human said, what the agents said and did, the gates passed. */
 const props = defineProps<{
   items: TimelineItem[]
-  /** Latest tool call per running run ("Edit src/billing/retry.ts"). */
-  activity: Map<number, string>
+  /** Latest tool call per running run ("Edit src/billing/retry.ts") and when anything last happened. */
+  activity: Map<number, { text?: string; at: string }>
   openRuns: Set<number>
   logs: Map<number, RunEvent[]>
   logErrors: Map<number, string>
@@ -43,6 +43,25 @@ const running = computed(() => {
   }
   return null
 })
+// The "last activity" line counts up while the page is open.
+const now = ref(Date.now())
+const tick = setInterval(() => (now.value = Date.now()), 15_000)
+onBeforeUnmount(() => clearInterval(tick))
+/** No sign of life for this long: say so, so a stuck agent stands out. Nothing is stopped. */
+const QUIET_MS = 10 * 60_000
+const working = computed(() => {
+  const r = running.value
+  if (!r || r.status !== 'running') return null
+  const live = props.activity.get(r.id)
+  const at = Date.parse(live?.at ?? r.lastActivityAt ?? r.startedAt)
+  const minutes = Math.max(0, Math.floor((now.value - at) / 60_000))
+  return {
+    text: live?.text ?? r.lastActivity ?? 'Working…',
+    ago: minutes < 1 ? 'just now' : `${minutes} min ago`,
+    quiet: now.value - at > QUIET_MS ? `No activity for ${minutes} min. If it looks stuck, send it a message below.` : null,
+  }
+})
+
 /** A note continues its run's block: no new speaker label. */
 function continues(i: number): boolean {
   const it = props.items[i]
@@ -179,8 +198,9 @@ function continues(i: number): boolean {
       <p class="task-thread-working">
         <span class="task-thread-pulse" aria-hidden="true" />
         <template v-if="running.status === 'queued'">Waiting for a free slot…</template>
-        <template v-else>{{ activity.get(running.id) ?? 'Working…' }}</template>
+        <template v-else-if="working">{{ working.text }} <span class="task-thread-ago">· {{ working.ago }}</span></template>
       </p>
+      <p v-if="working?.quiet" class="task-thread-quiet" role="status">{{ working.quiet }}</p>
     </li>
   </ol>
 </template>
@@ -296,12 +316,15 @@ function continues(i: number): boolean {
 .task-thread-approval--approved { color: var(--color-ok); }
 .task-thread-approval--changes_requested { color: var(--color-text); }
 
+.task-thread-ago { white-space: nowrap; }
+.task-thread-quiet { grid-column: 2; margin: 0; color: var(--color-warn); font-size: var(--text-sm); }
 .task-thread-working { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-family: var(--font-code); font-size: var(--text-sm); color: var(--color-text-muted); overflow-wrap: anywhere; }
 .task-thread-pulse { width: 8px; height: 8px; flex: none; background: var(--color-select); animation: task-thread-pulse 1s steps(2) infinite; }
 @keyframes task-thread-pulse { 50% { opacity: 0.2; } }
 
 @media (max-width: 760px) {
   .task-thread-item { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .task-thread-quiet { grid-column: auto; }
   .task-thread-item--continued .task-thread-who { display: none; }
   .task-thread-time { display: inline; margin-left: 4px; }
   .task-thread-log-toggle, .task-thread-unlock { min-height: 36px; }

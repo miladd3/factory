@@ -172,3 +172,27 @@ test('deleting a task removes its branch, and ids are not reused', async () => {
   assert.notEqual(t2.id, t.id)
   assert.ok(!existsSync(d.worktree!))
 })
+
+test('an agent that answers but leaves a command running does not hold the task', async () => {
+  const s = await server()
+  s.script([{ kind: 'implement', action: 'linger' }])
+  const repo = makeRepo({ 'factory.yaml': YAML(), 'src/a.ts': 'x\n' })
+  const { id: repoId } = await s.api('POST', '/api/repos', { path: repo })
+  const t = await s.api<Task>('POST', '/api/tasks', { repoId, title: 'Forgets a background job', start: true })
+  await until(s, t.id, 'awaiting_review')
+  const pids = readFileSync(join(s.agentDir, 'linger.pid'), 'utf8').split(' ').map(Number)
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  await waitFor(() => pids.every((p) => !alive(p)), 8000, () => `still running: ${pids.filter(alive)}`)
+})
+
+test('a running task says when its agent last did something', async () => {
+  const s = await server()
+  s.script([{ kind: 'implement', sleepMs: 3000 }])
+  const repo = makeRepo({ 'factory.yaml': YAML(), 'src/a.ts': 'x\n' })
+  const { id: repoId } = await s.api('POST', '/api/repos', { path: repo })
+  const t = await s.api<Task>('POST', '/api/tasks', { repoId, title: 'Slow one', start: true })
+  const run = await waitFor(async () => (await task(s, t.id)).runs.find((r) => r.stage === 'implement' && r.status === 'running'))
+  assert.ok(run.lastActivityAt && Date.now() - Date.parse(run.lastActivityAt) < 10_000)
+  await until(s, t.id, 'awaiting_review')
+  assert.equal((await task(s, t.id)).runs.find((r) => r.stage === 'implement')!.lastActivityAt, undefined, 'only while running')
+})

@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process'
 import { env } from '../env.ts'
 import { safeEnv } from '../childenv.ts'
+import { killGroup, track } from '../procs.ts'
 import { strictSchema } from './schema.ts'
 import { isLimitMessage, parseResetTime } from './limits.ts'
 import { LimitError, type AgentRequest, type AgentResult, type Provider, type UsageReporter } from './types.ts'
@@ -33,6 +34,9 @@ export function claudeArgs(req: AgentRequest): string[] {
   if (!req.persist && !req.resume) args.push('--no-session-persistence')
   return args
 }
+
+/** After its final answer the CLI normally exits at once; if it doesn't (it waits for a command still running), stop it. */
+const EXIT_GRACE_MS = 5000
 
 function describeTool(name: string, input: Record<string, any>): string {
   const target = input.file_path ?? input.path ?? input.pattern ?? input.command ?? ''
@@ -70,7 +74,21 @@ export function createClaude(report: UsageReporter): Provider {
       const childEnv = safeEnv({ ANTHROPIC_API_KEY: req.apiKey })
 
       return new Promise((resolve, reject) => {
-        const proc = spawn(env.claudeBin, claudeArgs(req), { cwd: req.cwd, env: childEnv, signal: req.signal })
+        const proc = spawn(env.claudeBin, claudeArgs(req), { cwd: req.cwd, env: childEnv, detached: true })
+        track(proc)
+        let settled = false
+        let exitTimer: ReturnType<typeof setTimeout> | undefined
+        const onAbort = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(exitTimer)
+          killGroup(proc)
+          const e = new Error('stopped')
+          e.name = 'AbortError'
+          reject(e)
+        }
+        if (req.signal?.aborted) queueMicrotask(onAbort)
+        else req.signal?.addEventListener('abort', onAbort, { once: true })
         let buf = ''
         let err = ''
         let sessionId = req.resume ?? ''
@@ -107,7 +125,14 @@ export function createClaude(report: UsageReporter): Provider {
                 if (!req.schema || !/^\s*[{[]/.test(c.text)) req.onLog?.('text', c.text)
               } else if (c.type === 'tool_use') req.onLog?.('tool', describeTool(c.name, c.input ?? {}))
             }
-          } else if (ev.type === 'result') result = ev
+          } else if (ev.type === 'result') {
+            result = ev
+            // The answer is in. Don't wait on anything the agent left running in the background.
+            exitTimer ??= setTimeout(() => {
+              req.onLog?.('status', 'The agent answered but left something running; Factory stopped it')
+              finish(null)
+            }, EXIT_GRACE_MS)
+          }
         }
 
         proc.stdout.on('data', (chunk) => {
@@ -120,8 +145,20 @@ export function createClaude(report: UsageReporter): Provider {
           }
         })
         proc.stderr.on('data', (c) => (err += c))
-        proc.on('error', (e) => reject(e.name === 'AbortError' ? e : new Error(`could not start claude: ${e.message}`)))
-        proc.on('close', (code) => {
+        proc.on('error', (e) => {
+          if (settled) return
+          settled = true
+          clearTimeout(exitTimer)
+          reject(new Error(`could not start claude: ${e.message}`))
+        })
+        proc.on('close', (code) => finish(code))
+        function finish(code: number | null) {
+          if (settled) return
+          settled = true
+          clearTimeout(exitTimer)
+          req.signal?.removeEventListener('abort', onAbort)
+          // Also stops anything the agent started and left behind.
+          killGroup(proc)
           if (buf.trim()) handle(buf.trim())
           const text: string = result?.result ?? lastText
           const message = String(text || err || `claude exited ${code}`)
@@ -145,7 +182,8 @@ export function createClaude(report: UsageReporter): Provider {
             }
           }
           resolve({ text, data: data as T, sessionId, tokens, costUsd })
-        })
+        }
+
         // A CLI that exits before reading its prompt must not crash the server (EPIPE).
         proc.stdin.on('error', () => {})
         proc.stdin.end(req.prompt)

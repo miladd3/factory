@@ -19,7 +19,7 @@ export interface AgentRequest {
   /** claude only: run on this API key instead of the logged-in plan (on_limit: api_key). */
   apiKey?: string
   signal?: AbortSignal
-  onLog?: (kind: 'text' | 'tool', text: string) => void
+  onLog?: (kind: 'text' | 'tool' | 'status', text: string) => void
   /** Called as soon as the session id is known, so a crash mid-run can still resume it. */
   onSession?: (id: string) => void
 }

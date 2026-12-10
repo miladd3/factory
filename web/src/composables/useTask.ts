@@ -180,8 +180,8 @@ export function useTask(id: () => number) {
 
   /** What the agents said (text, errors, locked-path reverts), for the timeline. */
   const notes = ref<RunEvent[]>([])
-  /** The latest thing the running agent did (a tool call), per run. */
-  const activity = reactive(new Map<number, string>())
+  /** The latest thing the running agent did (a tool call) and when anything last happened, per run. */
+  const activity = reactive(new Map<number, { text?: string; at: string }>())
   const changes = ref<TaskChange[]>([])
 
   async function loadNotes() {
@@ -217,8 +217,8 @@ export function useTask(id: () => number) {
       loadChangesSoon()
     } else if (e.type === 'run_log') {
       if (logs.has(e.runId)) append(e.runId, [e.event])
+      activity.set(e.runId, { text: e.event.kind === 'tool' ? e.event.text : activity.get(e.runId)?.text, at: e.event.at })
       if (e.event.kind === 'tool') {
-        activity.set(e.runId, e.event.text)
         loadChangesSoon(1500)
       } else if (e.event.kind === 'text' || e.event.kind === 'error' || e.event.kind === 'locked') void loadNotes()
     }
